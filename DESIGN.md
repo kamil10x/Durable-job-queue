@@ -1,404 +1,251 @@
-# Durable Job Queue
+# DESIGN.md --- Durable Job Queue (Week 1)
 
-### System design · PostgreSQL-backed background processing
+Status: draft for mentor review. Nothing is built before this is
+reviewed. Author: Shaik Kamil Date: 2026-12-13
 
-> **In one sentence:** Clients submit jobs through an HTTP API,
-> PostgreSQL stores and coordinates them, and workers execute them with
-> leases, retries, and safeguards against stale workers.
+------------------------------------------------------------------------
 
-## At a glance
+## 1. Goal in one paragraph
 
-  -----------------------------------------------------------------------
-  Concern                             Design
-  ----------------------------------- -----------------------------------
-  Source of truth                     PostgreSQL only
+> **In simple terms:** This service accepts background tasks, saves them
+> in PostgreSQL, and lets workers process them. If a worker crashes or a
+> task fails, the service can try again. Tasks that keep failing remain
+> available for a human to inspect.
 
-  API                                 FastAPI
+A Postgres-only background job service. Clients submit named jobs over
+HTTP; any number of workers claim and run them; workers may die at any
+moment; failed jobs retry with backoff; jobs that never succeed are kept
+for a human to inspect and retry; a retried submission never creates a
+second job; operators can see health via `GET /stats`. One shipped job
+type calls a slow, randomly failing partner API.
 
-  Workers                             Python workers; one active job per
-                                      worker in v1
-
-  Claim coordination                  Atomic `UPDATE` +
-                                      `FOR UPDATE SKIP LOCKED`
-
-  Crash recovery                      30-second leases and a
-                                      concurrent-safe reaper
-
-  Retry strategy                      Exponential backoff with full
-                                      jitter
-
-  Duplicate submissions               Optional `Idempotency-Key`,
-                                      enforced by a unique database index
-
-  Worker safety                       Fencing token on every
-                                      state-changing worker operation
-
-  Shipped example                     `partner.call`, which calls a slow,
-                                      intermittently failing partner API
-
-  Operations                          `GET /stats`, job inspection,
-                                      manual retry, and health check
-  -----------------------------------------------------------------------
-
-## 1. The problem this service solves
-
-A client submits work that may take longer than an HTTP request should
-remain open. The service stores the work, then lets one of many workers
-execute it in the background.
-
-Workers can crash, hang, or lose their database connection. The service
-must recover the work without silently losing it or allowing an old
-worker to overwrite a newer worker's result.
-
-The first shipped job type, `partner.call`, demonstrates this by calling
-a slow partner API that sometimes fails.
-
-### The system in one picture
+### System overview
 
 ``` mermaid
 flowchart LR
-    C[Client] -->|POST /jobs| API[FastAPI]
-    API -->|Commit job row| DB[(PostgreSQL)]
-    API -->|201 Created / 200 Replay| C
-
-    W1[Worker 1] -->|Claim due job| DB
-    W2[Worker 2] -->|Claim due job| DB
-    WN[Worker N] -->|Claim due job| DB
-
-    W1 --> H[Job handler]
-    W2 --> H
-    WN --> H
-    H --> P[Mock partner API]
-
-    W1 -->|Heartbeat / outcome| DB
-    W2 -->|Heartbeat / outcome| DB
-    WN -->|Heartbeat / outcome| DB
-
-    O[Operator] -->|GET /stats / inspect / retry| API
+    Client[Client] -->|POST /jobs| API[FastAPI]
+    API -->|Save job| DB[(PostgreSQL)]
+    API -->|Return job ID| Client
+    DB -->|Workers claim jobs| W1[Worker 1]
+    DB -->|Workers claim jobs| W2[Worker 2]
+    W1 --> Handler[Job handler]
+    W2 --> Handler
+    Handler --> Partner[Partner API]
+    W1 -->|Heartbeat and result| DB
+    W2 -->|Heartbeat and result| DB
+    Operator[Operator] -->|GET /stats / inspect / retry| API
 ```
 
-**Important:** PostgreSQL is both the durable job store and the
-coordination mechanism. There is no Redis, RabbitMQ, or Kafka
-dependency.
+**How to read it:** The API receives and stores a job. Workers take
+ready jobs from PostgreSQL and run them. They report progress and
+results back to PostgreSQL. The operator uses the API to check the queue
+and manage failed jobs.
 
-## 2. Guarantees and boundaries
+## 2. The guarantee (stated precisely)
 
-It is important to distinguish what the queue can guarantee from what it
-cannot guarantee about an external service.
+### What the system promises
 
-### What the service guarantees
+1.  **No job is ever lost.** Once `POST /jobs` returns 2xx, the job row
+    is committed in Postgres. Rows are never deleted by the system. A
+    job only leaves `queued`/`running` by a *fenced* transition to
+    `succeeded` or `dead`. At any moment, every submitted job is in
+    exactly one of: `queued`, `running`, `succeeded`, `dead`.
+2.  **At-least-once execution.** A job whose handler has started will be
+    run again if the worker dies, hangs past its lease, or the attempt
+    fails with a retryable error, until it succeeds or exhausts
+    `max_attempts`.
+3.  **Exactly-once *recorded outcome*.** A job is marked `succeeded` at
+    most once, and only by the worker that currently holds its lease
+    (fencing token). A worker that lost its lease (a "zombie") cannot
+    overwrite state.
+4.  **Exactly-once *submission*.** Two `POST /jobs` calls carrying the
+    same `Idempotency-Key` produce one job.
 
-1.  **Durable submission:** once `POST /jobs` returns a 2xx response,
-    the job row has been committed to PostgreSQL. The service does not
-    delete job rows.
-2.  **At-least-once execution:** if a worker crashes, its lease expires,
-    or an attempt fails retryably, the job is eligible to run again
-    until it succeeds or reaches its attempt limit.
-3.  **Fenced state changes:** only the worker holding the current lease
-    token can complete or retry a running job. A stale worker cannot
-    overwrite a newer attempt.
-4.  **Idempotent submission when requested:** concurrent requests with
-    the same `Idempotency-Key` create one job. Reusing the key with a
-    different request returns `409 Conflict`.
+### What the system does NOT promise
 
-Every submitted job is always represented by exactly one row in one of
-these states:
+> **Important distinction:** The queue can protect the job record in
+> PostgreSQL, but it cannot automatically guarantee that an external
+> service performs an action only once.
 
-``` mermaid
-stateDiagram-v2
-    [*] --> queued: submit
-    queued --> running: worker claims
-    running --> succeeded: handler succeeds
-    running --> queued: retryable failure / lease expires
-    running --> dead: permanent failure / attempts exhausted
-    dead --> queued: operator manually retries
-```
+-   **Not exactly-once side effects.** If a worker dies after the
+    handler performed an external effect (e.g. the partner API accepted
+    a request) but before the database records success, the job will run
+    again and the effect can happen twice. This is unavoidable with an
+    external system we cannot enlist in our transaction.
 
-Rows remain in the `jobs` table after success or failure. A `dead` job
-is not deleted; it is retained for investigation and possible manual
-retry.
+### What job authors must do
 
-### What the service does not guarantee
+-   Every handler must be **idempotent with respect to its external
+    effects**.
+-   The framework gives each handler a **stable idempotency key = the
+    job id** (the same across all attempts). Handlers must pass it to
+    any downstream system that supports idempotency keys (the partner
+    API call does this), or otherwise make the effect safe to repeat
+    (upsert, "send if not sent" check, etc.).
+-   Handlers must finish within the job type's `timeout` and must not
+    assume they run only once.
+-   Handlers must raise `RetryableError` for transient failures and
+    `PermanentError` for failures that retrying cannot fix. Any other
+    exception is treated as retryable.
 
-**It does not guarantee exactly-once external side effects.**
+### Consequence for the partner API
 
-For example, a worker might: 1. Send a request to the partner API. 2.
-Have the partner accept and process the request. 3. Crash before
-recording `succeeded` in PostgreSQL.
-
-The queue cannot know whether the external action happened. It must
-retry the job, so the partner may receive the action more than once.
-This is an unavoidable gap unless the downstream service participates
-through an idempotency mechanism.
-
-### What every job handler must do
-
--   Be safe to execute more than once.
--   Use the stable **job ID** as its downstream idempotency key wherever
-    the downstream service supports one.
--   Otherwise make external effects repeat-safe, for example with an
-    upsert or a "send only if not already sent" check.
--   Finish within its configured maximum runtime.
--   Raise `RetryableError` for transient failures and `PermanentError`
-    when retrying cannot help. Unclassified exceptions are treated as
-    retryable.
-
-The job ID is stable across attempts, so the same downstream idempotency
-key is reused on every retry.
-
-### Partner API outcome
-
--   If the mock partner honours idempotency keys, the external effect
-    can be effectively once per job.
--   If it does not, duplicate effects are possible only around an
-    interrupted attempt where the partner accepted the request but the
-    queue did not commit success. Chaos and soak tests will measure this
-    case. See [Q1](#q1-does-the-partner-support-idempotency-keys).
-
-## 3. Main components and responsibilities
-
-  -----------------------------------------------------------------------
-  Component                           Responsibility
-  ----------------------------------- -----------------------------------
-  HTTP API                            Validate submissions, create jobs,
-                                      return job state, expose stats and
-                                      operator actions
-
-  PostgreSQL                          Persist jobs and attempt history;
-                                      coordinate claims and leases
-
-  Worker                              Claim one job, execute its handler,
-                                      heartbeat, and record the outcome
-
-  Job registry                        Map job names to handlers and
-                                      per-type configuration
-
-  Lease reaper                        Recover jobs whose worker lease has
-                                      expired
-
-  Partner client                      Call the mock partner with a
-                                      timeout and stable idempotency key
-
-  Operator                            Inspect dead jobs and request a
-                                      manual retry
-  -----------------------------------------------------------------------
-
-### Typical job lifecycle
+The key situation is the gap between the partner accepting a request and
+PostgreSQL recording the job as successful:
 
 ``` mermaid
 sequenceDiagram
-    autonumber
-    participant Client
-    participant API
-    participant DB as PostgreSQL
     participant Worker
-    participant Partner as Partner API
-
-    Client->>API: POST /jobs
-    API->>DB: INSERT job
-    DB-->>API: committed job row
-    API-->>Client: 201 Created + job
-
-    Worker->>DB: Claim due job + create lease
-    DB-->>Worker: job + lease token
-    loop While handler is running
-        Worker->>DB: Extend lease (heartbeat)
-    end
-    Worker->>Partner: Call with job ID as idempotency key
-    Partner-->>Worker: Response
-    Worker->>DB: Fenced success / retry / dead transition
-    DB-->>Worker: Updated row, or zero rows if lease was lost
+    participant Partner
+    participant DB as PostgreSQL
+    Worker->>Partner: Send request (job ID as idempotency key)
+    Partner-->>Worker: Request accepted
+    Note over Worker: Worker may crash here
+    Worker->>DB: Record job as succeeded
 ```
 
-## 4. HTTP API
+If the worker crashes at the note, the queue may retry the job. The
+partner's idempotency-key support determines whether that repeated
+request creates a duplicate effect.
 
-### 4.1 Submit a job --- `POST /jobs`
+-   If the mock partner honours an idempotency key: effects are
+    exactly-once end to end.
+-   If it does not: duplicates are possible only for jobs whose worker
+    was killed in the window between "partner accepted" and "we
+    committed success". The chaos/soak tests measure exactly that set
+    and assert that every duplicate belongs to a job that had an attempt
+    interrupted. See open question Q1.
 
-Example request:
+## 3. API contract
 
-``` http
-POST /jobs
-Content-Type: application/json
-Idempotency-Key: invoice-8472-notification
+> **In simple terms:** This section defines how a client creates a job,
+> checks its status, and how an operator checks or manages the queue.
+
+### API flow
+
+``` mermaid
+flowchart TD
+    A[Client submits POST /jobs] --> B{Request valid?}
+    B -->|No| C[Return validation error]
+    B -->|Yes| D[Save job in PostgreSQL]
+    D --> E[Return 201 Created]
+    F[Client checks GET /jobs/id] --> G[Return current job and attempt history]
+    H[Operator calls GET /stats] --> I[Return queue and worker health]
 ```
+
+### `POST /jobs`
+
+Request body:
 
 ``` json
 {
   "name": "partner.call",
-  "payload": {
-    "customer_id": "cust_123",
-    "action": "refresh"
-  },
+  "payload": {"...": "..."},
   "priority": 0,
   "run_at": "2026-12-14T10:00:00Z",
   "max_attempts": 5
 }
 ```
 
+Header: `Idempotency-Key: <opaque string, 1–200 chars>` (optional).
+
+Decisions:
+
   -----------------------------------------------------------------------
-  Field                               Rules
+  Topic                               Decision
   ----------------------------------- -----------------------------------
-  `name`                              Must match a registered job type.
-                                      Unknown names return `422`.
+  `name`                              Must be a registered job type,
+                                      otherwise `422`. Rejecting early
+                                      beats a job that can never run.
 
-  `payload`                           Must be a JSON object. Maximum
-                                      serialized size: 64 KB. Oversized
-                                      payloads return `413`. Stored as
-                                      `jsonb`.
+  `payload`                           JSON object, max 64 KB serialized,
+                                      else `413 Payload Too Large`.
+                                      Stored as `jsonb`.
 
-  `priority`                          Integer from `-100` to `100`;
-                                      default `0`. A higher number runs
-                                      first.
+  `priority`                          Integer in `[-100, 100]`, default
+                                      `0`. **Higher number runs first.**
 
-  `run_at`                            Optional timezone-aware timestamp.
-                                      Naive timestamps return `422`.
-                                      Defaults to the database's current
-                                      time. A past timestamp means
-                                      "eligible immediately."
+  `run_at`                            Optional, must be timezone-aware
+                                      (naive → `422`). Default is the
+                                      database's `now()`. Past values
+                                      mean "run immediately".
 
-  `max_attempts`                      Optional integer from `1` to `20`.
-                                      Defaults to the job type's
-                                      configured value (5 by default).
-                                      Crashed attempts count.
+  `max_attempts`                      Optional, `1..20`, default per job
+                                      type (5). Counts every attempt
+                                      including ones lost to a crash.
+
+  Response                            `201` with the job on creation;
+                                      `200` with the *original* job on an
+                                      idempotent replay.
+
+  Same key, different request         `409 Conflict` (see §6).
+
+  No key supplied                     Every call creates a new job. This
+                                      is documented in the README.
   -----------------------------------------------------------------------
 
-`Idempotency-Key` is optional and must contain 1--200 characters when
-supplied.
-
-  -----------------------------------------------------------------------
-  Situation                           Response
-  ----------------------------------- -----------------------------------
-  New job created                     `201 Created` with the job
-
-  Same key and same request replayed  `200 OK` with the original job in
-                                      its current state
-
-  Same key reused with a different    `409 Conflict`
-  request                             
-
-  Unknown job type / invalid fields   `422 Unprocessable Entity`
-
-  Payload exceeds 64 KB               `413 Payload Too Large`
-  -----------------------------------------------------------------------
-
-If no idempotency key is supplied, each request creates a new job. This
-behaviour will be documented in the README.
-
-### 4.2 Inspect a job --- `GET /jobs/{id}`
+### `GET /jobs/{id}`
 
 Returns:
+`id, name, status, priority, run_at, attempts, max_attempts, payload, result, last_error, created_at, started_at, finished_at`,
+plus an `attempt_history` list (attempt number, worker, outcome, error,
+timings). `404` for unknown id, `422` for a malformed id.
 
--   `id`, `name`, `status`, `priority`, `run_at`
--   `attempts`, `max_attempts`, `payload`, `result`, `last_error`
--   `created_at`, `started_at`, `finished_at`
--   `attempt_history`: attempt number, worker ID, outcome, error, and
-    timing information
+### `GET /stats`
 
-Responses: - `404` when the UUID is valid but no job exists. - `422`
-when the ID is malformed.
+Returns (all computed in SQL, cheap, index-backed):
 
-### 4.3 Queue health --- `GET /stats`
+-   `jobs_by_status`: queued / running / succeeded / dead counts
+-   `queue`: `ready` (queued and due now), `scheduled` (queued with
+    future `run_at`, includes jobs waiting on retry backoff),
+    `oldest_ready_age_seconds` (the key lag indicator)
+-   `running`: count, and `expired_leases` (running jobs whose lease has
+    lapsed and not yet reaped; should be \~0)
+-   `dead`: count, and age of the oldest dead job
+-   `throughput`: succeeded and failed attempts in the last 1 and 5
+    minutes
+-   `workers`: active workers (heartbeat within the last 30 s)
+-   `status`: `"ok"`, `"degraded"` or `"critical"` with the reasons.
+    Example rules: no active workers while `ready > 0` → critical;
+    `oldest_ready_age_seconds` above a threshold → degraded; any dead
+    jobs → degraded.
 
-All metrics are computed in SQL and supported by indexes so this
-endpoint stays inexpensive.
+### Operator endpoints (my design, outside the fixed contract)
 
-  -----------------------------------------------------------------------
-  Section                             Values
-  ----------------------------------- -----------------------------------
-  `jobs_by_status`                    Counts for `queued`, `running`,
-                                      `succeeded`, and `dead`
+-   `GET /jobs?status=dead&limit=...` --- list jobs by status, to find
+    dead ones.
+-   `POST /jobs/{id}/retry` --- only valid for `dead` jobs; resets to
+    `queued`, `attempts = 0`, keeps history.
+-   `GET /health` --- liveness + DB connectivity (for docker compose and
+    CI).
 
-  `queue`                             `ready`, `scheduled`, and
-                                      `oldest_ready_age_seconds`
+## 4. Data model
 
-  `running`                           Current running count and
-                                      `expired_leases` not yet reaped
+> **In simple terms:** `jobs` stores the current state of each job.
+> `job_attempts` stores the history of each try. `workers` records which
+> workers are alive.
 
-  `dead`                              Dead-job count and age of the
-                                      oldest dead job
-
-  `throughput`                        Successful jobs and failed attempts
-                                      in the last 1 and 5 minutes
-
-  `workers`                           Workers with a heartbeat in the
-                                      last 30 seconds
-
-  `status`                            `ok`, `degraded`, or `critical`,
-                                      with explanatory reasons
-  -----------------------------------------------------------------------
-
-Definitions: - **Ready:** queued jobs whose `run_at` is due. -
-**Scheduled:** queued jobs whose `run_at` is in the future. This
-includes jobs waiting for retry backoff. - **Oldest ready age:** how
-long the oldest currently-ready job has been waiting. This is the main
-queue-lag indicator. - **Expired lease:** a running job whose lease
-deadline has passed but which has not yet been reaped. - **Active
-worker:** a worker whose last heartbeat was within 30 seconds.
-
-Initial health rules: - No active workers while `ready > 0` →
-`critical`. - Oldest ready age above the configured threshold →
-`degraded`. - One or more dead jobs → `degraded`.
-
-Thresholds will be configurable; exact SLO values remain an open
-question.
-
-### 4.4 Operator endpoints
-
-These are additional endpoints proposed for v1, beyond the fixed
-contract:
-
-  -----------------------------------------------------------------------
-  Endpoint                            Purpose
-  ----------------------------------- -----------------------------------
-  `GET /jobs?status=dead&limit=...`   List jobs by status so operators
-                                      can find failed jobs
-
-  `POST /jobs/{id}/retry`             Manually re-queue a `dead` job;
-                                      reset `attempts` to 0 and preserve
-                                      attempt history
-
-  `GET /health`                       Liveness check and database
-                                      connectivity check for Docker
-                                      Compose and CI
-  -----------------------------------------------------------------------
-
-Manual retry is allowed only for jobs currently in `dead` state.
-
-## 5. Data model
-
-### 5.1 Tables and relationships
+### How the tables relate
 
 ``` mermaid
 erDiagram
-    JOBS ||--o{ JOB_ATTEMPTS : has
+    JOBS ||--o{ JOB_ATTEMPTS : "has attempt history"
     JOBS {
         uuid id PK
         text name
         jsonb payload
-        smallint priority
         text status
-        timestamptz run_at
         int attempts
         int max_attempts
-        text idempotency_key UK
-        text request_hash
         uuid lease_token
         text locked_by
         timestamptz lease_expires_at
-        jsonb result
-        text last_error
-        timestamptz created_at
-        timestamptz updated_at
-        timestamptz started_at
-        timestamptz finished_at
     }
     JOB_ATTEMPTS {
         uuid id PK
         uuid job_id FK
         int attempt_no
         text worker_id
-        timestamptz started_at
-        timestamptz finished_at
         text outcome
         text error
     }
@@ -410,750 +257,527 @@ erDiagram
     }
 ```
 
-### 5.2 `jobs`
+    jobs
+      id                uuid pk (server-generated)
+      name              text not null
+      payload           jsonb not null
+      priority          smallint not null default 0
+      status            text not null  -- queued | running | succeeded | dead
+      run_at            timestamptz not null default now()
+      attempts          int not null default 0
+      max_attempts      int not null
+      idempotency_key   text null
+      request_hash      text null      -- sha256 of canonical (name, payload, priority, run_at, max_attempts)
+      lease_token       uuid null      -- fencing token, new on every claim
+      locked_by         text null      -- worker id
+      lease_expires_at  timestamptz null
+      result            jsonb null
+      last_error        text null
+      created_at, updated_at, started_at, finished_at   timestamptz
 
-The `jobs` table is the source of truth. Important fields:
+    job_attempts          -- append-only history for humans
+      id, job_id, attempt_no, worker_id, started_at, finished_at,
+      outcome (succeeded | failed_retry | failed_permanent | lease_expired), error
 
-  -----------------------------------------------------------------------
-  Field                               Meaning
-  ----------------------------------- -----------------------------------
-  `id`                                Server-generated UUID; stable
-                                      identity of the job
+    workers
+      id text pk, started_at, last_heartbeat_at, current_job_id
 
-  `name`, `payload`                   Registered handler name and its
-                                      JSON input
+Indexes:
 
-  `priority`, `run_at`                Scheduling information
+-   `UNIQUE (idempotency_key) WHERE idempotency_key IS NOT NULL` --- the
+    dedupe guarantee is enforced by the database, not by application
+    code.
+-   Partial index `(priority DESC, run_at, id) WHERE status = 'queued'`
+    --- claim query.
+-   Partial index `(lease_expires_at) WHERE status = 'running'` ---
+    reaper query.
+-   Index on `(status, finished_at)` --- stats windows.
 
-  `status`                            `queued`, `running`, `succeeded`,
-                                      or `dead`
+Constraints (`CHECK`): valid status values; `attempts <= max_attempts`;
+a `running` row must have `lease_token`, `locked_by`, `lease_expires_at`
+non-null.
 
-  `attempts`, `max_attempts`          Number of attempts used and the
-                                      allowed maximum
+**Dead jobs live in the same table** with `status = 'dead'`; they are
+never deleted. A separate dead-letter table was rejected (§9).
 
-  `idempotency_key`                   Optional client key for
-                                      deduplicating submissions
+All time comparisons use the **database clock** (`now()`), never worker
+clocks, so skewed worker machines cannot break leases or `run_at`.
 
-  `request_hash`                      Hash of the canonical request, used
-                                      to detect key reuse with different
-                                      input
+## 5. Worker design
 
-  `lease_token`                       New UUID for every claim; fences
-                                      out stale workers
+### State machine
 
-  `locked_by`                         Worker currently holding the lease
+> **State meanings:** `queued` means waiting to be claimed; `running`
+> means a worker currently owns a lease; `succeeded` means the handler
+> completed; `dead` means automatic processing has stopped and human
+> attention may be needed.
 
-  `lease_expires_at`                  Database timestamp after which the
-                                      claim is considered expired
+### Job lifecycle diagram
 
-  `result`, `last_error`              Handler result and most recent
-                                      error
+``` mermaid
+stateDiagram-v2
+    [*] --> queued: submit
+    queued --> running: worker claims job
+    running --> succeeded: success
+    running --> queued: retryable failure / lease expires
+    running --> dead: permanent failure / attempts exhausted
+    dead --> queued: human requests retry
+```
 
-  timestamps                          Creation, update, start, and finish
-                                      times
-  -----------------------------------------------------------------------
+                submit
+                  │
+                  ▼
+              ┌────────┐  claim (attempts+1, new lease)  ┌─────────┐
+       ┌─────▶│ queued │────────────────────────────────▶│ running │
+       │      └────────┘                                 └────┬────┘
+       │          ▲                                           │
+       │          │ retryable failure / lease expired,        ├── success ───────▶ succeeded
+       │          │ attempts < max  (run_at = now + backoff)  │
+       │          └───────────────────────────────────────────┤
+       │                                                      └── permanent failure, or
+       │  human: POST /jobs/{id}/retry                            attempts >= max ───▶ dead
+       └──────────────────────────────────────────────────────────────────────────────┘
 
-### 5.3 `job_attempts`
+### Claiming
 
-Append-only history for debugging and audit. Each execution attempt
-records its worker, start and finish times, outcome, and error. Lease
-expiry is recorded as `lease_expired`.
+> **In simple terms:** A worker selects one due job, marks it as
+> running, increments its attempt count, and creates a lease in one
+> database operation. Other workers skip the row while it is locked.
 
-### 5.4 `workers`
-
-Tracks worker identity and liveness. A worker is considered active when
-its heartbeat is no more than 30 seconds old.
-
-### 5.5 Indexes and constraints
-
-  -----------------------------------------------------------------------
-  Index / constraint                  Why it exists
-  ----------------------------------- -----------------------------------
-  Unique partial index on             Makes submission deduplication safe
-  `idempotency_key` where not null    under concurrency
-
-  Partial index                       Helps workers find the next
-  `(priority DESC, run_at, id)` where eligible job
-  status is `queued`                  
-
-  Partial index on `lease_expires_at` Helps the reaper find expired
-  where status is `running`           leases
-
-  Index on `(status, finished_at)`    Supports status and throughput
-                                      statistics
-  -----------------------------------------------------------------------
-
-Checks: - `status` must be one of the four supported states. -
-`attempts <= max_attempts`. - A `running` job must have non-null
-`lease_token`, `locked_by`, and `lease_expires_at`.
-
-**Dead jobs stay in `jobs` with `status = 'dead'`.** A separate
-dead-letter table is intentionally not used.
-
-### 5.6 Time source
-
-All scheduling and lease comparisons use the **PostgreSQL clock**, not
-worker-machine clocks. This avoids incorrect lease decisions caused by
-clock skew between workers.
-
-## 6. Worker execution and recovery
-
-### 6.1 Claiming a job
-
-A worker claims one due job in a short database transaction. The claim
-increments the attempt count and creates a fresh lease token.
+A single short transaction:
 
 ``` sql
-UPDATE jobs
-SET status = 'running',
-    attempts = attempts + 1,
-    lease_token = :new_uuid,
-    locked_by = :worker_id,
-    lease_expires_at = now() + :lease_interval,
-    started_at = now()
+UPDATE jobs SET status='running', attempts=attempts+1,
+       lease_token=:new_uuid, locked_by=:worker,
+       lease_expires_at = now() + :lease, started_at = now()
 WHERE id = (
-    SELECT id
-    FROM jobs
-    WHERE status = 'queued'
-      AND run_at <= now()
-    ORDER BY priority DESC, run_at, id
-    FOR UPDATE SKIP LOCKED
-    LIMIT 1
+  SELECT id FROM jobs
+  WHERE status='queued' AND run_at <= now()
+  ORDER BY priority DESC, run_at, id
+  FOR UPDATE SKIP LOCKED
+  LIMIT 1
 )
 RETURNING *;
 ```
 
-Why this works: - `FOR UPDATE SKIP LOCKED` allows multiple workers to
-claim different rows without waiting on the same locked job. - The claim
-and lease assignment happen atomically. - No long-running transaction is
-held open while the handler runs. - Higher-priority ready jobs are
-considered first; ties are ordered by `run_at`, then `id`.
+`FOR UPDATE SKIP LOCKED` lets many workers pull concurrently without
+blocking each other and without two workers getting the same row. The
+claim and the lease are one atomic statement, so there is no window
+where a job is "taken" but has no expiry.
 
-### 6.2 Lease and heartbeat
+### Lease, heartbeat, reaper
 
-Initial timing:
-
-  Setting                                                     Value
-  --------------------------------- -------------------------------
-  Lease duration                                         30 seconds
-  Heartbeat interval                                     10 seconds
-  Reaper interval                     About 10 seconds, with jitter
-  Default handler maximum runtime                        60 seconds
-  Active-worker window for stats                         30 seconds
-
-While the handler runs, the worker extends its lease every 10 seconds:
-
-``` sql
-UPDATE jobs
-SET lease_expires_at = now() + interval '30 seconds'
-WHERE id = :job_id
-  AND status = 'running'
-  AND lease_token = :lease_token;
-```
-
-If this update affects zero rows, the worker no longer owns the job. It
-must stop trying to record an outcome and abandon the work as safely as
-possible.
-
-Heartbeats stop after the job type's maximum runtime. This ensures a
-hung handler cannot keep a lease alive forever.
-
-### 6.3 Reaping expired leases
-
-Every worker periodically runs the reaper. There is no separate
-singleton reaper process.
+> **The three ideas:** A **lease** is a temporary ownership period. A
+> **heartbeat** renews that period while the worker is active. The
+> **reaper** finds jobs whose leases expired and makes them eligible for
+> another attempt or marks them dead.
 
 ``` mermaid
 flowchart TD
-    A[Find running jobs with expired leases] --> B{Attempts reached max_attempts?}
-    B -->|No| C[Record lease_expired attempt]
-    C --> D[Move job to queued]
-    D --> E[Set run_at using retry backoff]
-    B -->|Yes| F[Record lease_expired attempt]
-    F --> G[Move job to dead]
+    A[Worker claims job] --> B[Lease starts: 30 seconds]
+    B --> C[Heartbeat every 10 seconds]
+    C --> D{Worker still owns job?}
+    D -->|Yes| E[Continue handler]
+    E --> C
+    D -->|No / lease expires| F[Reaper finds expired lease]
+    F --> G{Attempts left?}
+    G -->|Yes| H[Queue job again with backoff]
+    G -->|No| I[Mark job dead]
 ```
 
-The reaper: 1. Finds `running` jobs where `lease_expires_at < now()`. 2.
-Locks rows using a concurrency-safe `FOR UPDATE SKIP LOCKED` pattern. 3.
-Appends a `lease_expired` attempt record. 4. If attempts remain, moves
-the job back to `queued` and sets a future `run_at` using backoff. 5. If
-the attempt limit has been reached, moves the job to `dead`.
+-   Lease length: 30 s. The worker extends it every 10 s with
+    `UPDATE ... WHERE id=:id AND lease_token=:token`. If that update
+    touches 0 rows, the worker lost the job and must abandon it.
+-   Heartbeats stop after the job type's `max_runtime`, so a hung
+    handler eventually loses its lease and the job is retried elsewhere.
+-   **Reaper:** every worker runs the reaper query on a timer (about
+    every 10 s, with jitter). No separate singleton process is needed,
+    because the query is safe to run concurrently
+    (`FOR UPDATE SKIP LOCKED`). It finds `running` rows with
+    `lease_expires_at < now()` and either re-queues them (with backoff)
+    or marks them `dead` if `attempts >= max_attempts`, recording a
+    `lease_expired` attempt.
+-   A crash **counts as an attempt**. This stops a job that crashes its
+    worker every time (a "poison pill") from looping forever.
 
-Multiple workers may run the reaper safely because they skip rows locked
-by another reaper transaction.
+### Fencing on completion
 
-**A crash consumes an attempt.** This prevents a poison-pill job from
-crashing workers forever without ever reaching its attempt limit.
-
-### 6.4 Fencing: preventing stale workers from changing state
-
-A worker receives a new random `lease_token` every time it claims a job.
-Every completion, failure, or retry update must include that token:
-
-``` sql
-UPDATE jobs
-SET status = 'succeeded',
-    result = :result,
-    finished_at = now()
-WHERE id = :job_id
-  AND status = 'running'
-  AND lease_token = :lease_token;
-```
-
-If the update affects zero rows, the worker has been superseded or the
-job is no longer running. Its result is discarded.
+> **In simple terms:** Every time a worker claims a job, it receives a
+> new unique token. A worker must present that token when updating the
+> job. If another worker has taken over, the old token no longer
+> matches, so the old worker's update changes zero rows.
 
 ``` mermaid
 sequenceDiagram
     participant A as Worker A (old)
     participant DB as PostgreSQL
     participant B as Worker B (new)
-
     A->>DB: Claim job with token A
-    Note over A: A pauses / hangs
-    Note over DB: Token A lease expires
-    B->>DB: Reaper re-queues, then B claims with token B
-    B->>DB: Complete WHERE lease_token = B
-    DB-->>B: 1 row updated
-    A->>DB: Late completion WHERE lease_token = A
+    Note over A: Worker A pauses; lease expires
+    B->>DB: Claim job with token B
+    B->>DB: Complete job using token B
+    DB-->>B: Update accepted
+    A->>DB: Late completion using token A
     DB-->>A: 0 rows updated
-    Note over DB: The stale worker cannot overwrite B's outcome
+    Note over DB: Old worker cannot overwrite new result
 ```
 
-Fencing protects the **database outcome**. It cannot stop a stale
-process from completing an external side effect after it has lost its
-lease. That is why handlers must also be idempotent.
+Every terminal/retry transition is:
 
-## 7. Retry policy and failure classification
+``` sql
+UPDATE jobs SET ... WHERE id = :id AND status='running' AND lease_token = :token;
+```
 
-### 7.1 Backoff
+If it affects 0 rows, the worker was superseded; it discards its outcome
+and logs it. This is what makes "recorded outcome exactly once" true
+even with zombie workers.
 
-Use exponential backoff with full jitter:
+### Retry policy
 
-\[ `\text{delay}`{=tex} =
-U(0, `\min`{=tex}(`\text{cap}`{=tex}, `\text{base}`{=tex}
-`\times 2`{=tex}\^{(`\text{attempt}`{=tex}-1)})) \]
+> **In simple terms:** A temporary failure does not cause an immediate
+> retry. The service waits for a randomly chosen delay that generally
+> grows after each failed attempt. This helps avoid sending a large
+> burst of retries to a partner that is already struggling.
 
-Where: - `U(0, x)` is a uniformly random delay between zero and `x`. -
-Base delay = 5 seconds. - Maximum delay (cap) = 15 minutes.
+-   Backoff: **exponential with full jitter**:
+    `delay = uniform(0, min(cap, base * 2^(attempt-1)))`, `base = 5 s`,
+    `cap = 15 min`. Jitter prevents thundering herds against a
+    struggling partner.
+-   If a handler raises a `RetryableError` carrying a `retry_after`
+    (e.g. from a `Retry-After` header), that value is used as a lower
+    bound.
+-   `PermanentError` → straight to `dead`, no more attempts.
+-   Partner API classification: network error / timeout / `5xx` / `429`
+    → retryable; other `4xx` → permanent.
+-   Retries re-use the same row (`run_at` moves forward), so the job id
+    is stable for clients polling it.
 
-Jitter spreads retries over time so many failed jobs do not hit a
-struggling partner at once.
+### Polling, shutdown
 
-If a `RetryableError` includes `retry_after` (for example, from an HTTP
-`Retry-After` header), use that value as a **minimum** delay.
+-   Workers poll every \~1 s with jitter when idle, and immediately try
+    again after finishing a job. `LISTEN/NOTIFY` is deliberately left
+    out of v1 (§9); polling is simple and correct, and NOTIFY could be
+    added later as a latency optimisation without changing correctness.
+-   `SIGTERM`: stop claiming, let the current job finish within a grace
+    period; if it cannot, stop heartbeating and let the lease expire
+    (same path as a crash). No special "release" logic that could itself
+    be buggy.
+-   Each worker runs one job at a time in v1; scale by running more
+    workers. In-process concurrency is a possible later change.
 
-### 7.2 Failure classification
+## 6. Idempotent submission
 
-  -----------------------------------------------------------------------
-  Failure                 Classification          Action
-  ----------------------- ----------------------- -----------------------
-  Network error or        Retryable               Retry with backoff
-  connection reset                                
+> **In simple terms:** If a client sends the same request again because
+> it did not receive the first response, the idempotency key lets the
+> service return the existing job instead of creating another one.
 
-  Request timeout         Retryable               Retry with backoff
-
-  Partner HTTP `5xx`      Retryable               Retry with backoff
-
-  Partner HTTP `429`      Retryable               Retry; respect
-                                                  `Retry-After`
-
-  Other partner HTTP      Permanent               Move directly to `dead`
-  `4xx`                                           
-
-  `PermanentError` from   Permanent               Move directly to `dead`
-  handler                                         
-
-  `RetryableError` from   Retryable               Retry with backoff
-  handler                                         
-
-  Any unclassified        Retryable               Retry with backoff
-  exception                                       
-
-  Worker lease expires    Interrupted attempt     Reaper retries or marks
-                                                  dead
-  -----------------------------------------------------------------------
-
-A retryable failure returns the job to `queued` with a future `run_at`.
-A permanent failure moves it directly to `dead`. Any failure that
-reaches `max_attempts` also moves the job to `dead`.
-
-### 7.3 State transition summary
-
-  Current state   Event                                   Next state
-  --------------- --------------------------------------- -------------
-  `queued`        Worker claims due job                   `running`
-  `running`       Handler succeeds and lease is valid     `succeeded`
-  `running`       Retryable failure and attempts remain   `queued`
-  `running`       Permanent failure                       `dead`
-  `running`       Lease expires and attempts remain       `queued`
-  `running`       Lease expires at attempt limit          `dead`
-  `dead`          Operator requests manual retry          `queued`
-
-## 8. The example job: `partner.call`
-
-The first registered job type calls the mock partner API.
-
-1.  Validate the payload with a Pydantic model when the job is
-    submitted.
-2.  Resolve the registered `partner.call` handler.
-3.  Call the partner with a hard client-side timeout shorter than the
-    job's maximum runtime.
-4.  Send the stable job ID as the partner idempotency key. Confirm the
-    exact header or field with the mock partner.
-5.  Classify the response using the retry rules in [Section
-    7](#7-retry-policy-and-failure-classification).
-6.  Store the partner response body in the job's `result` field.
-
-The partner client is injected into the handler. Tests can therefore
-use: - The real mock partner. - A fake that raises errors or simulates a
-crash. - A fake that records every request and idempotency key.
-
-## 9. Idempotent submission
-
-Submission idempotency prevents a client retry from creating a second
-job when the original response was lost.
-
-### How it works
+### Submission decision flow
 
 ``` mermaid
 flowchart TD
-    A[POST /jobs with Idempotency-Key] --> B[Build canonical request hash]
-    B --> C[INSERT ... ON CONFLICT DO NOTHING]
-    C --> D{Was a row inserted?}
-    D -->|Yes| E[Return 201 with new job]
-    D -->|No| F[Load existing job for key]
-    F --> G{Request hash matches?}
-    G -->|Yes| H[Return 200 with original job]
-    G -->|No| I[Return 409 Conflict]
+    A[POST /jobs with Idempotency-Key] --> B[Try to insert job]
+    B --> C{Was a new row inserted?}
+    C -->|Yes| D[Return 201 with new job]
+    C -->|No| E[Read existing job for that key]
+    E --> F{Does request_hash match?}
+    F -->|Yes| G[Return 200 with original job]
+    F -->|No| H[Return 409 Conflict]
 ```
 
-Implementation approach:
+-   Client sends `Idempotency-Key`. Insert is
+    `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING RETURNING *`.
+    If nothing is returned, the existing row is selected and returned.
+-   This is safe under concurrent duplicate requests because the unique
+    index arbitrates, not an application-level "check then insert".
+-   On replay, compare `request_hash`. Same hash → `200` with the
+    original job. Different hash → `409`, because the key is being
+    reused for a different request, which is almost certainly a client
+    bug.
+-   Keys are scoped globally (not per job name) for simplicity. Keys
+    live as long as the job row (retention: Q5).
+-   Replays return the job in its *current* state, not a snapshot of the
+    creation response.
+-   Separate from this: the **handler** idempotency key is the job id
+    (§2). Two different concepts, both documented in the README.
 
-``` sql
-INSERT INTO jobs (...)
-VALUES (...)
-ON CONFLICT (idempotency_key) DO NOTHING
-RETURNING *;
+## 7. The partner job type
+
+> **In simple terms:** `partner.call` is the example job that
+> demonstrates the full flow: validate its input, call the partner,
+> classify the response, and save the result or retry decision.
+
+### Partner job flow
+
+``` mermaid
+flowchart TD
+    A[Submit partner.call] --> B[Validate payload with Pydantic]
+    B --> C[Worker runs handler]
+    C --> D[Call mock partner with job ID as idempotency key]
+    D --> E{Partner response}
+    E -->|Success| F[Store response as result]
+    E -->|Network error / timeout / 5xx / 429| G[RetryableError: retry]
+    E -->|Other 4xx| H[PermanentError: dead]
 ```
 
-If no row is returned, load the existing row for that key and compare
-its `request_hash` with the incoming request hash.
+-   Job name: `partner.call`. Payload is validated with a Pydantic model
+    at submission time.
+-   Handler calls the mock partner with a hard client-side timeout
+    (shorter than the job's `max_runtime`; the heartbeat keeps the lease
+    alive while the call is in flight), sends the job id as the
+    idempotency key (header name to be confirmed against the mock),
+    classifies the response per §5, and stores the partner's response
+    body as `result`.
+-   The partner client is injected so tests can use the real mock, a
+    fake that crashes, or a fake that records every request.
 
--   Same hash: return `200 OK` with the original job in its **current**
-    state.
--   Different hash: return `409 Conflict`.
--   No key supplied: create a new job every time.
+## 8. How the guarantees will be proven (test plan)
 
-The unique partial index is the concurrency boundary. Do not implement
-this as an application-level "check, then insert," because two
-concurrent requests could both pass the check.
+> **In simple terms:** Each guarantee has a test that deliberately
+> creates the situation it is designed to handle. These tests check the
+> database state and, where relevant, what the mock partner actually
+> received.
 
-### What goes into the request hash?
+### Test strategy overview
 
-SHA-256 of a canonical representation of:
-
-`name`, `payload`, `priority`, `run_at`, and `max_attempts`.
-
-Canonicalization must be deterministic: equivalent JSON objects should
-produce the same serialized representation regardless of key order.
-Defaults must be resolved consistently before hashing.
-
-Keys are global rather than scoped by job name. They remain for as long
-as their job rows remain. Retention is an open question.
-
-### Two different idempotency keys
-
-  -----------------------------------------------------------------------
-  Key                     Used by                 Purpose
-  ----------------------- ----------------------- -----------------------
-  Client                  `POST /jobs`            Prevent duplicate job
-  `Idempotency-Key`                               creation
-
-  Job ID                  Handler → partner API   Make repeated handler
-                                                  attempts safe
-                                                  downstream
-  -----------------------------------------------------------------------
-
-These solve different problems and should not be confused.
-
-## 10. Polling, shutdown, and worker lifecycle
-
-### Polling
-
--   Workers poll about once per second while idle, with jitter.
--   After finishing a job, a worker immediately tries to claim another.
--   PostgreSQL remains the source of truth; no notification is required
-    for correctness.
--   `LISTEN/NOTIFY` may be added later as a latency optimisation, but
-    polling remains the fallback.
-
-### Graceful shutdown
-
-On `SIGTERM`: 1. Stop claiming new jobs. 2. Allow the current job to
-finish within the configured grace period. 3. If it cannot finish, stop
-heartbeating and let the lease expire. 4. Let the normal reaper path
-recover the job.
-
-There is deliberately no special "release job" operation during
-shutdown. Reusing the ordinary lease-expiry path keeps recovery logic
-consistent.
-
-### Concurrency in v1
-
-Each worker runs one job at a time. Increase throughput by running more
-worker processes or containers. Multiple jobs per process may be
-considered later.
-
-## 11. How the design will be tested
-
-The tests are intended to prove the guarantees, not merely exercise the
-happy path.
+``` mermaid
+flowchart TD
+    A[Test scenarios] --> B[Normal execution]
+    A --> C[Worker crash / SIGKILL]
+    A --> D[Slow or failing partner]
+    A --> E[Concurrent submissions]
+    B --> F[Check job states and attempt history]
+    C --> F
+    D --> G[Compare database with partner request log]
+    E --> H[Verify only one job per idempotency key]
+```
 
   -----------------------------------------------------------------------
-  Guarantee / behaviour               Test
+  Claim                               Test
   ----------------------------------- -----------------------------------
-  No submitted job disappears         Submit N jobs, kill workers
-                                      randomly, restart them, then verify
-                                      every job ends in `succeeded` or
-                                      `dead` after the system becomes
-                                      quiet
+  No job lost                         Submit N jobs, kill workers
+                                      randomly, restart; assert every id
+                                      ends `succeeded` or `dead`, none
+                                      missing or stuck `running`/`queued`
+                                      after a quiet period.
 
-  Exclusive claims                    Run N workers against M jobs
-                                      without crashes; verify no job is
-                                      processed concurrently by two valid
-                                      lease holders
+  Claims are exclusive                N workers, M jobs, handler records
+                                      its job id; with no kills, each job
+                                      runs exactly once.
 
-  Crash recovery                      `SIGKILL` a worker mid-job; verify
-                                      lease expiry, a new attempt,
-                                      incremented attempt count, and
-                                      `lease_expired` history
+  Crash recovery                      Kill a worker mid-job with
+                                      `SIGKILL`; assert the lease
+                                      expires, job is retried, `attempts`
+                                      incremented, history shows
+                                      `lease_expired`.
 
-  Fencing                             Pause Worker A past lease expiry,
-                                      let Worker B claim and finish, then
-                                      resume A; verify A cannot change
-                                      the final database state
+  Fencing                             Simulate a zombie: pause a worker
+                                      past its lease, let another finish
+                                      the job, resume the first; assert
+                                      the first cannot change the final
+                                      state.
 
-  Retry and backoff                   Fail a handler k times, then
-                                      succeed; verify attempts and that
-                                      retry times fall within jitter
-                                      bounds
+  Retry & backoff                     Handler failing k times then
+                                      succeeding; assert attempt count,
+                                      increasing `run_at` gaps within the
+                                      jitter bounds.
 
-  Dead jobs and manual retry          Force a job to fail permanently or
-                                      exhaust attempts; verify `dead`,
-                                      then verify manual retry re-queues
-                                      it and preserves history
+  Dead-letter & manual retry          Always-failing job reaches `dead`
+                                      after `max_attempts`; `POST /retry`
+                                      revives it; permanent errors skip
+                                      retries.
 
-  Submission idempotency              Send the same key concurrently (for
-                                      example, 50 requests); verify one
-                                      row. Reuse the key with a different
-                                      body and verify `409`
+  Idempotent submission               Fire the same key concurrently
+                                      (e.g. 50 threads); assert one row.
+                                      Same key with different body →
+                                      `409`.
 
-  Partner delivery behaviour          Compare database state with the
-                                      mock partner's request log; verify
-                                      succeeded jobs were received and
-                                      duplicates are explainable by
-                                      interrupted attempts
+  Delivery claim vs reality           Chaos and soak tests compare our DB
+                                      to the **mock partner's
+                                      received-request log**: every
+                                      `succeeded` job was received ≥ 1
+                                      time; duplicates only for jobs with
+                                      an interrupted attempt; no received
+                                      request for a job we never created;
+                                      with idempotency honoured, effects
+                                      == 1 per job.
 
-  Stats correctness                   Seed known states and timestamps;
-                                      compare every `/stats` field with
-                                      expected SQL results
+  Stats are truthful                  Seed known states; assert `/stats`
+                                      numbers match.
   -----------------------------------------------------------------------
 
-### Chaos test
+Chaos test: small scale, deterministic kill points (before the call,
+during, after the call but before commit). Soak test: thousands of jobs,
+several workers, random `SIGKILL`s with a supervisor restarting them;
+runs in CI with a reduced size and manually at full size.
 
-Use deterministic kill points: - Before the partner request. - During
-the partner request. - After partner acceptance but before the database
-success commit.
+## 9. Alternatives considered and rejected
 
-This makes the dangerous crash window reproducible.
+> **How to read this section:** Each row records an option that was
+> considered and the reason it is not part of this version of the
+> design.
 
-### Soak test
+  --------------------------------------------------------------------------
+  Alternative                            Why rejected
+  -------------------------------------- -----------------------------------
+  Redis / RabbitMQ / Kafka               Forbidden by the brief; also adds a
+                                         second place where jobs can be
+                                         lost.
 
-Run thousands of jobs with several workers. Randomly `SIGKILL` workers
-and have a supervisor restart them. Run a smaller version in CI and a
-larger version manually.
+  `SELECT ... FOR UPDATE` without        Workers serialise on the same top
+  `SKIP LOCKED`                          row; throughput collapses.
 
-### What the partner audit should prove
+  Optimistic claim                       Thundering contention under many
+  (`UPDATE ... WHERE status='queued'`,   workers; more complex than
+  retry on 0 rows)                       `SKIP LOCKED`.
 
--   Every `succeeded` job was received by the mock at least once.
--   Every duplicate request is associated with an interrupted attempt.
--   No request exists for a job that was never created.
--   When partner idempotency is enabled, there is one external effect
-    per job.
+  Postgres advisory locks to hold a job  A lock is tied to a DB session; a
+                                         long handler would pin a connection
+                                         per job. Leases in rows are
+                                         visible, queryable and survive
+                                         connection drops.
 
-The mock's received-request log or a test wrapper must provide enough
-evidence to check these statements.
+  Long-lived DB transaction for the      Holds a connection and snapshot for
+  whole job                              the handler's duration; one slow
+                                         partner call would bloat the DB.
 
-## 12. Alternatives considered
+  Visibility-timeout without fencing     A zombie could overwrite a newer
+  token                                  attempt's result.
 
-  -----------------------------------------------------------------------
-  Alternative                         Why it is not used in v1
-  ----------------------------------- -----------------------------------
-  Redis, RabbitMQ, or Kafka           The brief requires PostgreSQL only;
-                                      another broker adds another system
-                                      to operate
+  Separate dead-letter table             Moving rows between tables is
+                                         another transition that can lose
+                                         data; a status value is simpler and
+                                         keeps id and history stable.
 
-  `FOR UPDATE` without `SKIP LOCKED`  Workers can block behind the same
-                                      top row and reduce throughput
+  Delete jobs on success                 Breaks `GET /jobs/{id}` and the
+                                         "never lost" audit. Retention can
+                                         be a later, explicit policy.
 
-  Optimistic claim with repeated      Creates avoidable contention and
-  updates                             more complicated retry logic
+  Auto-dedupe by payload hash            Legitimately identical jobs (send
+                                         the same reminder twice) would be
+                                         silently dropped. Dedupe is opt-in
+                                         via a client key.
 
-  PostgreSQL advisory locks for job   Locks are tied to DB sessions and
-  ownership                           can pin a connection for the full
-                                      handler duration
+  Client-generated job ids               Invites collisions and enumeration;
+                                         the idempotency key already covers
+                                         retries.
 
-  One long transaction per job        Holds a connection and snapshot
-                                      open during slow external calls
+  `LISTEN/NOTIFY` as the only wake-up    Notifications are lost if nobody is
+                                         listening; polling is the source of
+                                         truth. May be added as an
+                                         optimisation.
 
-  Lease without fencing token         A stale worker could overwrite the
-                                      result of a newer attempt
+  Separate reaper/scheduler process      One more thing that can die and one
+                                         more container; a concurrent-safe
+                                         reaper inside each worker removes
+                                         the single point of failure.
 
-  Separate dead-letter table          Moving a job between tables adds
-                                      another state transition; a status
-                                      in the same row is simpler
+  Exactly-once claims                    Not achievable against an external
+                                         partner; I state at-least-once
+                                         honestly and push idempotency to
+                                         the edge.
+  --------------------------------------------------------------------------
 
-  Delete successful jobs              Breaks job lookup and the
-                                      auditability requirement
+## 10. Assumptions I'm making (applied consistently unless the client says otherwise)
 
-  Automatic dedupe by payload hash    Two intentionally identical jobs
-                                      may be legitimate; dedupe must be
-                                      opt-in
+> These are the starting assumptions for v1. If the client or mentor
+> gives a different requirement, the relevant design decision may need
+> to change.
 
-  Client-generated job IDs            Adds collision and enumeration
-                                      concerns; the idempotency key
-                                      handles client retries
-
-  `LISTEN/NOTIFY` as the only wake-up Notifications can be missed when no
-  mechanism                           worker is listening
-
-  Separate reaper process             Adds another process that can fail;
-                                      every worker can safely run the
-                                      reaper
-
-  Exactly-once external execution     Cannot be guaranteed without
-                                      downstream cooperation;
-                                      at-least-once plus idempotent
-                                      handlers is honest and recoverable
-  -----------------------------------------------------------------------
-
-## 13. Assumptions for v1
-
-1.  One PostgreSQL instance with durable commits
-    (`synchronous_commit = on`; normal durable `fsync` settings).
-2.  Expected volume is thousands to low millions of jobs per day, not
-    10,000 jobs per second.
-3.  Payloads are small JSON objects, at most 64 KB. Large data is stored
-    elsewhere and referenced by the payload.
-4.  Handlers can be made idempotent, or the downstream system supports
+1.  Single Postgres instance with durable commits
+    (`synchronous_commit = on`, default fsync). If Postgres loses
+    committed data, no queue on top can help.
+2.  Job volume is in the thousands to low millions per day, so a polling
+    Postgres queue is adequate; we are not aiming for 10k jobs/s.
+3.  Payloads are small JSON (≤ 64 KB); large blobs are referenced, not
+    embedded.
+4.  Handlers can be made idempotent, or the downstream supports
     idempotency keys.
-5.  There is no strict FIFO guarantee. Ready jobs are ordered by
-    priority, then `run_at`, then ID; retries re-enter the queue.
-6.  Priority applies only to ready jobs. A running low-priority job is
-    not pre-empted.
-7.  Authentication and multi-tenancy are outside v1 scope; the API is
-    internal.
-8.  PostgreSQL is the authoritative clock for leases and scheduling.
-9.  Handlers have a known maximum runtime (60 seconds by default); the
-    partner HTTP timeout is shorter.
-10. The mock partner exposes a received-request log or can be wrapped by
-    a test recorder.
+5.  No ordering guarantee between jobs beyond "priority, then `run_at`,
+    then id", and no strict FIFO under concurrency or retries.
+6.  Priority only orders ready jobs; there is no pre-emption of a
+    running low-priority job.
+7.  Authentication and multi-tenancy are out of scope for v1 (the API is
+    internal).
+8.  One timezone-safe clock: the database's.
+9.  Handlers have a known maximum runtime (default 60 s) and the partner
+    client has a shorter timeout.
+10. The mock partner will tell us (or let us observe) what it received,
+    so tests can audit it.
 
-## 14. Risks and limitations
+## 11. Open questions for the client / mentor
 
-  -----------------------------------------------------------------------
-  Risk                    Impact                  Mitigation / follow-up
-  ----------------------- ----------------------- -----------------------
-  PostgreSQL is a single  Queue availability and  Use durable storage,
-  point of failure        throughput depend on    backups, monitoring,
-                          the database            and a recovery plan
+> These points are not yet confirmed. They are listed so the mentor or
+> client can make the decisions that affect implementation.
 
-  External side-effect    A partner action may    Downstream idempotency
-  crash window            happen more than once   key; chaos tests
+-   **Q1.** Does the partner API support an idempotency key (header or
+    field), and how does it behave on a duplicate: return the original
+    result, or reject? This decides whether we can claim
+    effectively-once for the partner job.
+-   **Q2.** Does the mock partner expose a log/endpoint of received
+    requests for the chaos and soak tests, or should I record them
+    inside a test wrapper?
+-   **Q3.** What failure modes does the mock produce (HTTP 5xx, 429,
+    timeouts, connection resets, success-but-slow)? Which response codes
+    are retryable vs permanent?
+-   **Q4.** Is it acceptable that a job may run more than once
+    (at-least-once), provided job authors are told? Or is "at-most-once"
+    ever preferred for some jobs (e.g. never double-send an email even
+    at the cost of a possible loss)? The brief says "no job is ever
+    lost", so I'm assuming at-least-once.
+-   **Q5.** Retention: should succeeded jobs and idempotency keys be
+    kept forever, or expire after N days? (v1 keeps everything and
+    documents the growth.)
+-   **Q6.** Should a client be able to cancel a queued job? Not in v1;
+    easy to add.
+-   **Q7.** Does priority starvation matter? Under constant
+    high-priority load, low-priority jobs may wait indefinitely in v1.
+    Add aging if the client cares.
+-   **Q8.** Expected scale (jobs/day, payload size, number of workers)
+    and acceptable pickup latency? I assume about 1--2 s.
+-   **Q9.** Is `run_at` meant as "not before" (my assumption) or an
+    exact-time promise? Delivery will be at or after it, never before.
+-   **Q10.** Should the 'max attempts' default and backoff parameters be
+    configurable per job type or by the client at submission? v1: per
+    job type default, client may override `max_attempts`.
+-   **Q11.** Is a result expected to be visible to anyone with the job
+    id (no auth)? Are results sensitive?
+-   **Q12.** What are the SLOs behind "health at a glance" (what lag
+    counts as degraded)? I will start with defaults and make thresholds
+    configurable.
 
-  High-churn updates      Table and index bloat   Monitor autovacuum,
-                          can grow                tune it, and define
-                                                  retention
+## 12. Risks I already see (to be expanded in LIMITATIONS.md)
 
-  Handler cannot be       A blocked native or     Hard client timeouts,
-  stopped safely          external call may       process isolation if
-                          continue after lease    needed, fencing,
-                          loss                    idempotent effects
+> These are known limitations or failure scenarios to keep in mind
+> during implementation and review.
 
-  Incorrect timeout       A worker may lose its   Validate at startup:
-  configuration           lease while             partner timeout \< max
-                          legitimately running    runtime; heartbeat
-                                                  interval (10s) much
-                                                  less than lease (30s)
+-   Postgres is a single point of failure and the throughput ceiling.
+-   The window between "external effect done" and "success committed"
+    always exists; only idempotent handlers close it.
+-   Table bloat and index growth from high-churn `UPDATE`s; needs
+    autovacuum tuning and a retention policy.
+-   A handler that hangs in a C extension or blocking call cannot be
+    forcibly stopped in-process; we rely on lease expiry plus fencing,
+    and the zombie may still perform side effects until it notices.
+-   Heartbeat and reaper correctness depend on timeouts being sanely
+    ordered: `partner client timeout < job max_runtime`, and
+    `heartbeat interval (10 s) << lease (30 s)`. Misconfiguring these is
+    a failure mode; startup validation will reject inconsistent
+    settings.
+-   Clock correctness relies on DB time; DB failover with clock jump is
+    not handled.
 
-  Database clock jumps    Lease timing may be     Document as an
-  during failover         affected                operational limitation
-                                                  and monitor database
-                                                  failover behaviour
+## 13. Design for change (a requirement change is coming)
 
-  Priority starvation     Constant high-priority  Add priority aging if
-                          traffic may             required
-                          indefinitely delay      
-                          low-priority work       
+Things I'm keeping cheap to change: job types live in a registry with
+per-type config (timeout, max attempts, backoff); the claim query is
+isolated in one function (could add per-type concurrency limits or rate
+limits); the partner client is injected; the status enum is checked in
+one place; schema changes go through Alembic migrations.
 
-  Unbounded retention     Job and index storage   Agree on retention and
-                          grows continuously      archival policy before
-                                                  production scale
-  -----------------------------------------------------------------------
+## 14. Tech stack summary
 
-A stale worker may still perform an external side effect after losing
-its lease. Fencing prevents it from changing the queue's recorded state;
-it does not reach into the partner service and undo or stop an
-already-running request.
-
-## 15. Designed for future changes
-
-The following boundaries are intentionally kept small so later
-requirements can be added without redesigning the whole service:
-
--   **Job registry:** each job type owns its handler and configuration
-    (timeout, default attempts, backoff).
--   **Claim function:** one isolated claim implementation can later add
-    per-type concurrency limits or rate limits.
--   **Injected partner client:** makes the handler testable and lets the
-    integration change without rewriting queue logic.
--   **Central state definitions:** status values and transitions are
-    defined consistently and enforced by database constraints.
--   **Alembic migrations:** schema changes are versioned and repeatable.
--   **Polling abstraction:** `LISTEN/NOTIFY` can be added as an
-    optimisation without changing the durable queue model.
-
-## 16. Technology stack
-
-  -----------------------------------------------------------------------
-  Layer                               Choice
-  ----------------------------------- -----------------------------------
-  Language                            Python 3.11
-
-  HTTP API                            FastAPI
-
-  Database                            PostgreSQL 15
-
-  ORM / database access               SQLAlchemy 2 (synchronous engine
-                                      for workers)
-
-  Schema migrations                   Alembic
-
-  Validation                          Pydantic
-
-  Tests                               pytest with Docker-based
-                                      integration tests
-
-  Quality                             ruff and strict mypy; no inline
-                                      suppressions
-
-  Local environment                   Docker Compose
-  -----------------------------------------------------------------------
-
-`docker compose up` should bring up PostgreSQL, the migration step, the
-API, one or more workers, and the mock partner.
-
-## 17. Questions for the mentor / client
-
-These questions are deliberately separated from the current design
-decisions. The implementation can proceed using the assumptions above,
-but answers may change configuration or scope.
-
-### Partner integration
-
-**Q1. Does the partner support idempotency keys?** - Which header or
-request field should be used? - On a duplicate key, does it return the
-original result or reject the request? - This determines whether the
-partner effect can be effectively once per job.
-
-**Q2. Can the mock partner expose received requests?** - Is there an
-endpoint or log that chaos and soak tests can inspect? - If not, should
-the tests record requests in an injected wrapper?
-
-**Q3. Which failure modes does the mock produce?** - HTTP `5xx`, `429`,
-timeouts, connection resets, and slow successes? - Which response codes
-should be retryable versus permanent?
-
-### Delivery semantics and operations
-
-**Q4. Is at-least-once execution acceptable for all job types?** - The
-design assumes yes, because the brief says jobs must not be lost. - Are
-there job types where at-most-once behaviour is preferred, even if that
-risks losing work (for example, sending an email)?
-
-**Q5. How long should jobs and idempotency keys be retained?** - v1
-keeps them indefinitely. - Should successful jobs expire after a defined
-number of days?
-
-**Q6. Should clients be able to cancel queued jobs?** - Not included in
-v1. It can be added as an explicit state transition.
-
-**Q7. Is priority starvation acceptable?** - Under continuous
-high-priority traffic, low-priority jobs may wait indefinitely. - Should
-the queue add priority aging?
-
-**Q8. What scale and pickup latency should we target?** - Current
-assumption: thousands to low millions of jobs per day and about 1--2
-seconds of pickup latency. - Expected jobs per day, worker count,
-payload size, and peak rate would help validate this.
-
-**Q9. Is `run_at` a "not before" time or an exact delivery-time
-promise?** - Current design treats it as "not before." A job runs at or
-after that timestamp, never before.
-
-**Q10. Who controls retry settings?** - v1 uses per-job-type defaults;
-clients may override `max_attempts`. - Should base delay, cap, and
-default attempts be configurable per type or per submission?
-
-### API and service-level expectations
-
-**Q11. Who may read a job by ID?** - Current assumption: internal API
-with no authentication in v1. - Could payloads or results contain
-sensitive information?
-
-**Q12. What thresholds define healthy, degraded, and critical?** -
-Current rules are starter defaults. - What queue lag, worker
-availability, or dead-job count should trigger each status?
-
-## Appendix A. Key terms
-
-  -----------------------------------------------------------------------
-  Term                                Plain-language meaning
-  ----------------------------------- -----------------------------------
-  Job                                 A unit of background work submitted
-                                      by a client
-
-  Worker                              A process that claims and executes
-                                      jobs
-
-  Attempt                             One execution try, including a try
-                                      interrupted by a crash
-
-  Lease                               A time-limited ownership claim on a
-                                      running job
-
-  Heartbeat                           A periodic update that extends the
-                                      lease
-
-  Reaper                              The process that finds expired
-                                      leases and recovers those jobs
-
-  Fencing token                       A unique token that proves which
-                                      worker currently owns a job
-
-  Zombie worker                       An old worker that continues
-                                      running after its lease has been
-                                      lost
-
-  Idempotency                         Making repeated requests have the
-                                      same effective result as one
-                                      request
-
-  Dead job                            A job that will not be retried
-                                      automatically and needs inspection
-                                      or manual retry
-
-  Backoff                             Waiting longer before retrying a
-                                      repeatedly failing operation
-  -----------------------------------------------------------------------
+Python 3.11, FastAPI, SQLAlchemy 2 (sync engine for the worker, simple
+and predictable; API uses the same models), Alembic migrations, Postgres
+15, pytest with Docker-based integration tests, ruff and mypy (strict)
+with no inline suppressions, `docker compose up` brings up Postgres,
+migration step, API, N workers and the mock partner.
