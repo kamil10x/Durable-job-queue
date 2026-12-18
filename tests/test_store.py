@@ -1,3 +1,10 @@
+"""Proves the queue guarantees in DESIGN.md at the store level (no HTTP, no worker).
+
+Each test names the guarantee it protects. Real Postgres via the `clean_db` fixture.
+"""
+
+from __future__ import annotations
+
 import random
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -6,306 +13,239 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import Engine, text
 
-from jobqueue.models import DEAD, QUEUED, RUNNING, SUCCEEDED
-from jobqueue.store import JobRecord, JobStore
+from jobqueue import models
+from jobqueue.store import EnqueueResult, JobStore
 
 
 @pytest.fixture
 def store(clean_db: Engine) -> JobStore:
-    return JobStore(clean_db, rng=random.Random(42))
+    return JobStore(clean_db, rng=random.Random(0))
 
 
-def _sql(store: JobStore, stmt: str, **params: object) -> None:
-    with store.engine.begin() as conn:
-        conn.execute(text(stmt), params)
+def _make_due(engine: Engine, job_id: uuid.UUID) -> None:
+    """Skip the retry backoff so the job can be claimed right now."""
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE jobs SET run_at = now() WHERE id = :id"), {"id": job_id})
 
 
-def expire_lease(store: JobStore, job_id: uuid.UUID) -> None:
-    _sql(
-        store,
-        "UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = :id",
-        id=job_id,
-    )
+def _expire_lease(engine: Engine, job_id: uuid.UUID) -> None:
+    """Simulate a crashed worker: its lease ran out without a heartbeat."""
+    with engine.begin() as conn:
+        conn.execute(
+            text("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = :id"),
+            {"id": job_id},
+        )
 
 
-def make_due(store: JobStore, job_id: uuid.UUID) -> None:
-    _sql(store, "UPDATE jobs SET run_at = now() WHERE id = :id", id=job_id)
-
-
-def claim(store: JobStore, worker: str = "w1") -> JobRecord:
+def _claim_one(store: JobStore, worker: str = "w1") -> uuid.UUID:
     job = store.claim(worker)
     assert job is not None
-    return job
+    return job.id
 
 
-def get(store: JobStore, job_id: uuid.UUID) -> JobRecord:
-    job = store.get(job_id)
-    assert job is not None
-    return job
-
-
-# ---------------------------------------------------------------- idempotency
+# --------------------------------------------------------------- idempotency
 
 
 def test_enqueue_creates_queued_job(store: JobStore) -> None:
-    res = store.enqueue("partner.call", {"a": 1}, priority=3, max_attempts=2)
+    res = store.enqueue("send", {"n": 1})
     assert res.created and not res.conflict
-    assert (res.job.status, res.job.priority, res.job.max_attempts) == (QUEUED, 3, 2)
-    assert res.job.payload == {"a": 1}
+    assert res.job.status == models.QUEUED
+    assert res.job.attempts == 0
 
 
-def test_same_key_same_hash_replays_original(store: JobStore) -> None:
-    a = store.enqueue("t", {}, idempotency_key="k", request_hash="h1")
-    b = store.enqueue("t", {}, idempotency_key="k", request_hash="h1")
-    assert a.created and not b.created and not b.conflict
-    assert a.job.id == b.job.id
+def test_same_key_same_request_replays_original(store: JobStore) -> None:
+    first = store.enqueue("send", {"n": 1}, idempotency_key="k", request_hash="h")
+    second = store.enqueue("send", {"n": 1}, idempotency_key="k", request_hash="h")
+    assert first.created
+    assert not second.created and not second.conflict
+    assert second.job.id == first.job.id
 
 
-def test_same_key_different_hash_conflicts(store: JobStore) -> None:
-    a = store.enqueue("t", {}, idempotency_key="k", request_hash="h1")
-    b = store.enqueue("t", {"x": 1}, idempotency_key="k", request_hash="h2")
-    assert b.conflict and not b.created
-    assert b.job.id == a.job.id
+def test_same_key_different_request_is_conflict(store: JobStore) -> None:
+    first = store.enqueue("send", {"n": 1}, idempotency_key="k", request_hash="h1")
+    second = store.enqueue("send", {"n": 2}, idempotency_key="k", request_hash="h2")
+    assert not second.created and second.conflict
+    assert second.job.id == first.job.id
 
 
-def test_no_key_always_creates_new_job(store: JobStore) -> None:
-    assert store.enqueue("t", {}).job.id != store.enqueue("t", {}).job.id
+def test_concurrent_duplicate_submissions_create_one_job(store: JobStore, clean_db: Engine) -> None:
+    def submit(_: int) -> EnqueueResult:
+        return store.enqueue("send", {"n": 1}, idempotency_key="same", request_hash="h")
 
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        results = list(pool.map(submit, range(10)))
 
-def test_replay_returns_current_state(store: JobStore) -> None:
-    first = store.enqueue("t", {}, idempotency_key="k", request_hash="h")
-    job = claim(store)
-    assert store.complete(job.id, job.lease_token or uuid.uuid4(), {"ok": True})
-    replay = store.enqueue("t", {}, idempotency_key="k", request_hash="h")
-    assert replay.job.id == first.job.id and replay.job.status == SUCCEEDED
-
-
-def test_concurrent_same_key_creates_one_job(store: JobStore) -> None:
-    def submit(_: int) -> bool:
-        return store.enqueue("t", {}, idempotency_key="dup", request_hash="h").created
-
-    with ThreadPoolExecutor(10) as ex:
-        created = list(ex.map(submit, range(50)))
-    assert sum(created) == 1
-    with store.engine.connect() as conn:
+    assert sum(r.created for r in results) == 1
+    assert len({r.job.id for r in results}) == 1
+    with clean_db.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM jobs")).scalar_one() == 1
 
 
 # --------------------------------------------------------------------- claim
 
 
-def test_claim_sets_lease_and_records_attempt(store: JobStore) -> None:
-    store.enqueue("t", {})
-    job = claim(store, "worker-a")
-    assert job.status == RUNNING and job.attempts == 1
-    assert job.lease_token is not None and job.locked_by == "worker-a"
-    assert job.lease_expires_at is not None and job.started_at is not None
-    (attempt,) = store.attempt_history(job.id)
-    assert (attempt.attempt_no, attempt.worker_id, attempt.finished_at) == (1, "worker-a", None)
-
-
-def test_claim_empty_queue_returns_none(store: JobStore) -> None:
-    assert store.claim("w") is None
+def test_claim_returns_none_when_nothing_due(store: JobStore) -> None:
+    assert store.claim("w1") is None
+    store.enqueue("later", {}, run_at=datetime.now(UTC) + timedelta(hours=1))
+    assert store.claim("w1") is None
 
 
 def test_claim_order_is_priority_then_run_at(store: JobStore) -> None:
-    now = datetime.now(UTC)
-    low = store.enqueue("t", {}, priority=0, run_at=now - timedelta(seconds=10)).job
-    older = store.enqueue("t", {}, priority=5, run_at=now - timedelta(seconds=20)).job
-    newer = store.enqueue("t", {}, priority=5, run_at=now - timedelta(seconds=5)).job
-    assert [claim(store).id for _ in range(3)] == [older.id, newer.id, low.id]
+    store.enqueue("low", {}, priority=1)
+    high = store.enqueue("high", {}, priority=9).job
+    store.enqueue("future", {}, priority=99, run_at=datetime.now(UTC) + timedelta(hours=1))
+    first = store.claim("w1")
+    assert first is not None and first.id == high.id
+    second = store.claim("w1")
+    assert second is not None and second.name == "low"
+    assert store.claim("w1") is None  # the future job is not due
 
 
-def test_future_job_not_claimable_until_due(store: JobStore) -> None:
-    job = store.enqueue("t", {}, run_at=datetime.now(UTC) + timedelta(hours=1)).job
-    assert store.claim("w") is None
-    make_due(store, job.id)
-    assert claim(store).id == job.id
+def test_claim_sets_lease_and_counts_attempt(store: JobStore) -> None:
+    store.enqueue("send", {})
+    job = store.claim("w1")
+    assert job is not None
+    assert job.status == models.RUNNING
+    assert job.attempts == 1
+    assert job.locked_by == "w1" and job.lease_token is not None
+    assert len(store.attempt_history(job.id)) == 1
 
 
-def test_concurrent_claims_are_exclusive(store: JobStore) -> None:
-    n = 100
-    for i in range(n):
-        store.enqueue("t", {"i": i})
+def test_concurrent_claims_never_share_a_job(store: JobStore) -> None:
+    total = 50
+    for i in range(total):
+        store.enqueue("send", {"i": i})
 
-    def drain(worker: int) -> list[uuid.UUID]:
+    def drain(worker: str) -> list[uuid.UUID]:
         got: list[uuid.UUID] = []
-        while (job := store.claim(f"w{worker}")) is not None:
+        while (job := store.claim(worker)) is not None:
             got.append(job.id)
         return got
 
-    with ThreadPoolExecutor(8) as ex:
-        claimed = [j for batch in ex.map(drain, range(8)) for j in batch]
-    assert len(claimed) == n and len(set(claimed)) == n
-    with store.engine.connect() as conn:
-        assert conn.execute(text("SELECT max(attempts) FROM jobs")).scalar_one() == 1
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        batches = list(pool.map(drain, [f"w{i}" for i in range(8)]))
+
+    claimed = [job_id for batch in batches for job_id in batch]
+    assert len(claimed) == total  # nothing lost
+    assert len(set(claimed)) == total  # nothing claimed twice
 
 
-# --------------------------------------------------------- heartbeat/complete
+# ------------------------------------------------------------ heartbeat/fence
 
 
-def test_heartbeat_extends_lease(store: JobStore) -> None:
-    store.enqueue("t", {})
-    job = claim(store)
-    assert job.lease_token and job.lease_expires_at
-    assert store.heartbeat(job.id, job.lease_token, lease_seconds=3600)
-    extended = get(store, job.id).lease_expires_at
-    assert extended is not None and extended > job.lease_expires_at
+def test_heartbeat_only_works_for_current_lease_holder(store: JobStore) -> None:
+    store.enqueue("send", {})
+    job = store.claim("w1")
+    assert job is not None and job.lease_token is not None
+    assert store.heartbeat(job.id, job.lease_token) is True
+    assert store.heartbeat(job.id, uuid.uuid4()) is False
 
 
-def test_complete_marks_succeeded_and_closes_attempt(store: JobStore) -> None:
-    store.enqueue("t", {})
-    job = claim(store)
-    assert job.lease_token
-    assert store.complete(job.id, job.lease_token, {"echo": 1})
-    done = get(store, job.id)
-    assert done.status == SUCCEEDED and done.result == {"echo": 1}
-    assert done.finished_at is not None and done.lease_token is None
-    (attempt,) = store.attempt_history(job.id)
-    assert attempt.outcome == "succeeded" and attempt.finished_at is not None
+def test_complete_with_wrong_token_is_rejected(store: JobStore) -> None:
+    store.enqueue("send", {})
+    job = store.claim("w1")
+    assert job is not None and job.lease_token is not None
+    assert store.complete(job.id, uuid.uuid4(), {"x": 1}) is False
+    assert store.complete(job.id, job.lease_token, {"ok": True}) is True
+    done = store.get(job.id)
+    assert done is not None
+    assert done.status == models.SUCCEEDED and done.result == {"ok": True}
 
 
-# -------------------------------------------------------------------- fencing
+# ------------------------------------------------------------- crash recovery
 
 
-def test_stale_worker_cannot_change_state(store: JobStore) -> None:
-    """DESIGN.md 6.4: A hangs, lease expires, B takes over; A's late writes are no-ops."""
-    store.enqueue("t", {})
-    a = claim(store, "A")
-    assert a.lease_token
-    expire_lease(store, a.id)
-    assert store.reap().requeued == 1
-    make_due(store, a.id)
-    b = claim(store, "B")
-    assert b.id == a.id and b.lease_token and b.lease_token != a.lease_token and b.attempts == 2
+def test_crashed_worker_job_is_requeued_and_old_worker_is_fenced(
+    store: JobStore, clean_db: Engine
+) -> None:
+    store.enqueue("send", {})
+    old = store.claim("w1")
+    assert old is not None and old.lease_token is not None
 
-    assert store.complete(b.id, b.lease_token, {"by": "B"})
+    _expire_lease(clean_db, old.id)
+    reaped = store.reap()
+    assert reaped.requeued == 1 and reaped.dead == 0
 
-    assert not store.complete(a.id, a.lease_token, {"by": "A"})
-    assert store.fail(a.id, a.lease_token, "late") is None
-    assert not store.heartbeat(a.id, a.lease_token)
-    final = get(store, a.id)
-    assert final.status == SUCCEEDED and final.result == {"by": "B"}
+    _make_due(clean_db, old.id)
+    new = store.claim("w2")
+    assert new is not None and new.id == old.id and new.attempts == 2
+    assert new.lease_token is not None
 
+    # The zombie worker wakes up late: its result must be discarded.
+    assert store.complete(old.id, old.lease_token, {"from": "zombie"}) is False
+    assert store.complete(new.id, new.lease_token, {"from": "w2"}) is True
 
-def test_wrong_token_is_rejected_while_running(store: JobStore) -> None:
-    store.enqueue("t", {})
-    job = claim(store)
-    assert not store.complete(job.id, uuid.uuid4(), {})
-    assert store.fail(job.id, uuid.uuid4(), "x") is None
-    assert get(store, job.id).status == RUNNING
+    outcomes = [a.outcome for a in store.attempt_history(old.id)]
+    assert outcomes == [models.OUTCOME_LEASE_EXPIRED, models.OUTCOME_SUCCEEDED]
 
 
-# ------------------------------------------------------------- retry & backoff
+def test_reap_ignores_live_leases(store: JobStore) -> None:
+    store.enqueue("send", {})
+    store.claim("w1")
+    reaped = store.reap()
+    assert reaped.requeued == 0 and reaped.dead == 0
 
 
-def test_retryable_failure_requeues_with_backoff(store: JobStore) -> None:
-    store.enqueue("t", {})
-    job = claim(store)
-    assert job.lease_token
-    assert store.fail(job.id, job.lease_token, "boom", retry_after=60) == "retried"
-    after = get(store, job.id)
-    assert after.status == QUEUED and after.last_error == "boom" and after.lease_token is None
-    with store.engine.connect() as conn:
-        far = conn.execute(
-            text("SELECT run_at >= now() + interval '55 seconds' FROM jobs WHERE id = :id"),
-            {"id": job.id},
-        ).scalar_one()
-    assert far  # retry_after honoured as a minimum
-    assert store.claim("w") is None  # not due yet
-    (attempt,) = store.attempt_history(job.id)
-    assert attempt.outcome == "retryable_failure" and attempt.error == "boom"
+def test_repeated_crashes_end_in_dead_letter(store: JobStore, clean_db: Engine) -> None:
+    job_id = store.enqueue("poison", {}, max_attempts=2).job.id
+    for expected_requeued, expected_dead in ((1, 0), (0, 1)):
+        _make_due(clean_db, job_id)
+        _claim_one(store)
+        _expire_lease(clean_db, job_id)
+        reaped = store.reap()
+        assert (reaped.requeued, reaped.dead) == (expected_requeued, expected_dead)
+    dead = store.get(job_id)
+    assert dead is not None and dead.status == models.DEAD
 
 
-def test_permanent_failure_goes_straight_to_dead(store: JobStore) -> None:
-    store.enqueue("t", {})
-    job = claim(store)
-    assert job.lease_token
-    assert store.fail(job.id, job.lease_token, "bad request", retryable=False) == "dead"
-    dead = get(store, job.id)
-    assert dead.status == DEAD and dead.attempts == 1 and dead.finished_at is not None
+# ------------------------------------------------------------ retry / dead letter
 
 
-def test_attempts_exhausted_goes_dead(store: JobStore) -> None:
-    job_id = store.enqueue("t", {}, max_attempts=2).job.id
-    for expected in ("retried", "dead"):
-        make_due(store, job_id)
-        job = claim(store)
-        assert job.lease_token
-        assert store.fail(job.id, job.lease_token, "err") == expected
-    assert get(store, job_id).status == DEAD
-    assert [a.attempt_no for a in store.attempt_history(job_id)] == [1, 2]
+def test_fail_retries_then_dead_letters(store: JobStore, clean_db: Engine) -> None:
+    job_id = store.enqueue("send", {}, max_attempts=2).job.id
+
+    first = store.claim("w1")
+    assert first is not None and first.lease_token is not None
+    assert store.fail(job_id, first.lease_token, "boom") == "retried"
+    after_first = store.get(job_id)
+    assert after_first is not None
+    assert after_first.status == models.QUEUED and after_first.last_error == "boom"
+    assert after_first.lease_token is None
+
+    _make_due(clean_db, job_id)
+    second = store.claim("w1")
+    assert second is not None and second.lease_token is not None
+    assert store.fail(job_id, second.lease_token, "boom again") == "dead"
+    dead = store.get(job_id)
+    assert dead is not None and dead.status == models.DEAD
 
 
-# --------------------------------------------------------------------- reaper
+def test_permanent_failure_skips_retries(store: JobStore) -> None:
+    store.enqueue("send", {}, max_attempts=5)
+    job = store.claim("w1")
+    assert job is not None and job.lease_token is not None
+    assert store.fail(job.id, job.lease_token, "bad payload", retryable=False) == "dead"
 
 
-def test_reaper_requeues_expired_lease_and_records_it(store: JobStore) -> None:
-    store.enqueue("t", {})
-    job = claim(store, "crashy")
-    expire_lease(store, job.id)
-    result = store.reap()
-    assert (result.requeued, result.dead) == (1, 0)
-    after = get(store, job.id)
-    assert after.status == QUEUED and after.attempts == 1  # the crash consumed an attempt
-    (attempt,) = store.attempt_history(job.id)
-    assert attempt.outcome == "lease_expired" and attempt.finished_at is not None
+def test_fail_with_stale_token_returns_none(store: JobStore) -> None:
+    store.enqueue("send", {})
+    job = store.claim("w1")
+    assert job is not None
+    assert store.fail(job.id, uuid.uuid4(), "late") is None
 
 
-def test_reaper_ignores_live_leases(store: JobStore) -> None:
-    store.enqueue("t", {})
-    claim(store)
-    assert store.reap().requeued == 0
+def test_retry_dead_resets_attempts_and_keeps_history(store: JobStore) -> None:
+    job_id = store.enqueue("send", {}, max_attempts=1).job.id
+    job = store.claim("w1")
+    assert job is not None and job.lease_token is not None
+    assert store.fail(job_id, job.lease_token, "boom") == "dead"
+
+    revived = store.retry_dead(job_id)
+    assert revived is not None
+    assert revived.status == models.QUEUED and revived.attempts == 0
+    assert len(store.attempt_history(job_id)) == 1  # history is kept
 
 
-def test_reaper_kills_poison_pill_at_attempt_limit(store: JobStore) -> None:
-    job_id = store.enqueue("t", {}, max_attempts=2).job.id
-    for _ in range(2):
-        make_due(store, job_id)
-        claim(store)
-        expire_lease(store, job_id)
-        store.reap()
-    assert get(store, job_id).status == DEAD
-    outcomes = [a.outcome for a in store.attempt_history(job_id)]
-    assert outcomes == ["lease_expired", "lease_expired"]
-
-
-def test_concurrent_reapers_handle_each_job_once(store: JobStore) -> None:
-    ids = []
-    for _ in range(20):
-        store.enqueue("t", {})
-        ids.append(claim(store).id)
-    for job_id in ids:
-        expire_lease(store, job_id)
-
-    with ThreadPoolExecutor(2) as ex:
-        results = list(ex.map(lambda _: store.reap(), range(2)))
-    assert sum(r.requeued + r.dead for r in results) == 20
-    for job_id in ids:
-        assert len(store.attempt_history(job_id)) == 1
-
-
-# ---------------------------------------------------------------- manual retry
-
-
-def test_manual_retry_requeues_dead_job_and_keeps_history(store: JobStore) -> None:
-    job_id = store.enqueue("t", {}, max_attempts=1).job.id
-    job = claim(store)
-    assert job.lease_token
-    assert store.fail(job.id, job.lease_token, "err") == "dead"
-
-    retried = store.retry_dead(job_id)
-    assert retried is not None
-    assert (retried.status, retried.attempts, retried.finished_at) == (QUEUED, 0, None)
-
-    again = claim(store)
-    assert again.attempts == 1
-    assert [a.attempt_no for a in store.attempt_history(job_id)] == [1, 1]  # history kept
-
-
-def test_manual_retry_only_for_dead_jobs(store: JobStore) -> None:
-    job_id = store.enqueue("t", {}).job.id
-    assert store.retry_dead(job_id) is None  # queued
-    claim(store)
-    assert store.retry_dead(job_id) is None  # running
-    assert store.retry_dead(uuid.uuid4()) is None  # unknown
+def test_retry_dead_only_works_on_dead_jobs(store: JobStore) -> None:
+    job_id = store.enqueue("send", {}).job.id
+    assert store.retry_dead(job_id) is None

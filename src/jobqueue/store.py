@@ -75,6 +75,14 @@ class ReapResult:
     dead: int
 
 
+@dataclass(frozen=True)
+class Stats:
+    by_status: dict[str, int]
+    oldest_queued_age_seconds: float | None  # age of the longest-waiting *due* job
+    active_workers: int  # heartbeat within the last 30 s
+    succeeded_last_minute: int
+
+
 def _record(cls: type[_T], row: Any) -> _T:
     return cls(**cast("dict[str, Any]", dict(row)))
 
@@ -341,6 +349,51 @@ class JobStore:
                 .one_or_none()
             )
         return None if row is None else _record(JobRecord, row)
+
+    def worker_heartbeat(self, worker_id: str, current_job_id: uuid.UUID | None) -> None:
+        """Record that a worker is alive (DESIGN.md 5.4). Upsert on the workers table."""
+        with self.engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO workers (id, current_job_id) VALUES (:id, :job)
+                    ON CONFLICT (id) DO UPDATE
+                    SET last_heartbeat_at = now(), current_job_id = :job
+                    """
+                ),
+                {"id": worker_id, "job": current_job_id},
+            )
+
+    def stats(self) -> Stats:
+        """Operator view for GET /stats. Read-only, uses the database clock."""
+        with self.engine.connect() as conn:
+            counts: dict[str, int] = dict(
+                conn.execute(text("SELECT status, count(*) FROM jobs GROUP BY status")).all()
+            )
+            age = conn.execute(
+                text(
+                    "SELECT EXTRACT(EPOCH FROM now() - min(run_at)) FROM jobs"
+                    " WHERE status = 'queued' AND run_at <= now()"
+                )
+            ).scalar_one()
+            workers = conn.execute(
+                text(
+                    "SELECT count(*) FROM workers "
+                    "WHERE last_heartbeat_at > now() - interval '30 seconds'"
+                )
+            ).scalar_one()
+            recent = conn.execute(
+                text(
+                    "SELECT count(*) FROM jobs"
+                    " WHERE status = 'succeeded' AND finished_at > now() - interval '1 minute'"
+                )
+            ).scalar_one()
+        return Stats(
+            by_status={s: int(counts.get(s, 0)) for s in models.STATUSES},
+            oldest_queued_age_seconds=None if age is None else float(age),
+            active_workers=int(workers),
+            succeeded_last_minute=int(recent),
+        )
 
 
 def _close_attempt(conn: Connection, job_id: uuid.UUID, outcome: str, error: str | None) -> None:
