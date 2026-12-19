@@ -163,6 +163,28 @@ class JobStore:
             )
         return None if row is None else _record(JobRecord, row)
 
+    def list_jobs(
+        self, *, status: str | None = None, limit: int = 50, offset: int = 0
+    ) -> list[JobRecord]:
+        """Newest first. Used by GET /jobs?status= so operators can find dead jobs."""
+        with self.engine.connect() as conn:
+            rows = (
+                conn.execute(
+                    text(
+                        """
+                        SELECT * FROM jobs
+                        WHERE CAST(:status AS text) IS NULL OR status = :status
+                        ORDER BY created_at DESC, id
+                        LIMIT :limit OFFSET :offset
+                        """
+                    ),
+                    {"status": status, "limit": limit, "offset": offset},
+                )
+                .mappings()
+                .all()
+            )
+        return [_record(JobRecord, r) for r in rows]
+
     def attempt_history(self, job_id: uuid.UUID) -> list[AttemptRecord]:
         with self.engine.connect() as conn:
             rows = (
