@@ -54,3 +54,4 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 addopts = "-ra"
 markers = ["chaos: crash/recovery tests", "soak: long-running load tests"]
+pythonpath = ["."]

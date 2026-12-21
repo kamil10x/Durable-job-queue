@@ -32,6 +32,8 @@ from sqlalchemy import Engine, text
 from jobqueue.mock_partner import PartnerConfig, PartnerState, create_app
 from jobqueue.store import JobStore
 
+from .chaos_harness import run_scenario, status_counts
+
 
 class PartnerServer:
     """Mock partner served over real HTTP in a background thread."""
@@ -180,9 +182,13 @@ def _run_scenario(
                 break
 
             # Kill a worker that is holding a job RIGHT NOW (mid-execution).
-            if kills < max_kills and holders and (kills == 0 or rng.random() < 0.4):
-                if _hard_kill(_pid_of(rng.choice(holders))):
-                    kills += 1
+            if (
+                kills < max_kills
+                and holders
+                and (kills == 0 or rng.random() < 0.4)
+                and _hard_kill(_pid_of(rng.choice(holders)))
+            ):
+                kills += 1
             time.sleep(0.15)
         else:
             with engine.connect() as conn:
@@ -275,3 +281,49 @@ def test_without_partner_idempotency_duplicate_effects_happen(
     )
     assert _status_counts(clean_db) == {"succeeded": jobs}  # nothing lost...
     assert any(r["applied"] > 1 for r in result.receipts.values())  # ...but duplicated
+
+
+def test_soak_thousands_of_jobs_with_random_worker_kills(
+    clean_db: Engine, database_url: str
+) -> None:
+    jobs = int(os.environ.get("SOAK_JOBS", "2000"))
+    result = run_scenario(
+        database_url=database_url,
+        engine=clean_db,
+        store=JobStore(clean_db),
+        partner_config=PartnerConfig(
+            min_delay=0.0,
+            max_delay=0.02,
+            error_rate=0.1,
+            rate_limit_rate=0.02,
+            lost_response_rate=0.05,
+            dedupe=True,
+            seed=2026,
+        ),
+        jobs=jobs,
+        workers=6,
+        max_kills=20,
+        kill_probability=0.15,
+        timeout=600.0,
+    )
+
+    assert result.kills >= 5, f"only {result.kills} workers were killed"
+
+    # Nothing lost, nothing stuck, nothing dead-lettered by accident.
+    assert status_counts(clean_db) == {"succeeded": jobs}
+
+    # The partner (ground truth) saw every job, and applied each exactly once.
+    assert set(result.receipts) == {str(i) for i in result.job_ids}
+    over_applied = {k: v for k, v in result.receipts.items() if v["applied"] != 1}
+    assert over_applied == {}
+
+    # No job was left holding a lease, and every crash was recorded as such.
+    with clean_db.connect() as conn:
+        leased = conn.execute(
+            text("SELECT count(*) FROM jobs WHERE lease_token IS NOT NULL")
+        ).scalar_one()
+        expired = conn.execute(
+            text("SELECT count(*) FROM job_attempts WHERE outcome = 'lease_expired'")
+        ).scalar_one()
+    assert leased == 0
+    assert expired >= 1
