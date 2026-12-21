@@ -1,3 +1,9 @@
+x-app: &app
+  build: .
+  environment:
+    DATABASE_URL: postgresql+psycopg://jobqueue:jobqueue@db:5432/jobqueue
+    PARTNER_URL: http://partner:9000
+
 services:
   db:
     image: postgres:15
@@ -14,6 +20,44 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+
+  # Mock partner API: slow, flaky, keeps receipts (GET :9000/receipts).
+  partner:
+    build: .
+    command: ["uvicorn", "jobqueue.mock_partner:app", "--host", "0.0.0.0", "--port", "9000"]
+    ports:
+      - "9000:9000"
+
+  # One-shot: apply migrations, then exit. api and worker wait for it to succeed.
+  migrate:
+    <<: *app
+    command: ["python", "-m", "jobqueue.migrate"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *app
+    command: ["uvicorn", "jobqueue.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "jobqueue.run_worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      partner:
+        condition: service_started
+    # Longer than the longest job, so `docker stop` lets the current job finish.
+    stop_grace_period: 40s
+    deploy:
+      replicas: 3
 
 volumes:
   pgdata:
