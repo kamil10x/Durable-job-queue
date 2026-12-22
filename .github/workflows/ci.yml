@@ -7,6 +7,7 @@ on:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:15
@@ -23,6 +24,7 @@ jobs:
           --health-retries 20
     env:
       TEST_DATABASE_URL: postgresql+psycopg://jobqueue:jobqueue@localhost:5432/jobqueue_test
+      SOAK_JOBS: "500" # reduced size in CI (DESIGN.md section 8); full size: run locally
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -38,3 +40,38 @@ jobs:
         run: mypy
       - name: pytest
         run: pytest
+
+  # Proves the brief's "starts with `docker compose up`" requirement on a clean machine.
+  compose-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the whole stack
+        run: docker compose up -d --build
+      - name: Wait for the API
+        run: |
+          for i in $(seq 1 60); do
+            curl -fs localhost:8000/health && exit 0
+            sleep 2
+          done
+          echo "API did not become healthy"; exit 1
+      - name: Submit a job and wait for it to succeed
+        run: |
+          id=$(curl -fs -X POST localhost:8000/jobs \
+            -H 'Content-Type: application/json' \
+            -d '{"name":"echo","payload":{"ok":true}}' \
+            | python3 -c 'import sys, json; print(json.load(sys.stdin)["id"])')
+          for i in $(seq 1 30); do
+            status=$(curl -fs localhost:8000/jobs/$id \
+              | python3 -c 'import sys, json; print(json.load(sys.stdin)["status"])')
+            [ "$status" = "succeeded" ] && exit 0
+            sleep 2
+          done
+          echo "job did not succeed (last status: $status)"; exit 1
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
