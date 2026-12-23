@@ -9,12 +9,25 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 
-from .schemas import AttemptOut, JobCreate, JobDetail, JobOut, StatsOut
+from .schemas import (
+    AttemptOut,
+    DeadStats,
+    JobCreate,
+    JobDetail,
+    JobOut,
+    QueueStats,
+    RunningStats,
+    StatsOut,
+    ThroughputStats,
+    WorkerStats,
+)
 from .store import JobStore
+
+MAX_PAYLOAD_BYTES = 64 * 1024  # DESIGN.md section 3
 
 router = APIRouter()
 
@@ -34,6 +47,11 @@ def request_hash(body: JobCreate) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def payload_size_bytes(payload: dict[str, Any]) -> int:
+    """Size of the payload as compact UTF-8 JSON (what we store, give or take whitespace)."""
+    return len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode())
+
+
 @router.post("/jobs", response_model=JobOut, status_code=201)
 def submit_job(
     body: JobCreate,
@@ -47,6 +65,8 @@ def submit_job(
     job_types: set[str] | None = getattr(request.app.state, "job_types", None)
     if job_types is not None and body.name not in job_types:
         raise HTTPException(422, f"unknown job type {body.name!r}")
+    if payload_size_bytes(body.payload) > MAX_PAYLOAD_BYTES:
+        raise HTTPException(413, f"payload is larger than {MAX_PAYLOAD_BYTES} bytes")
 
     result = store.enqueue(
         body.name,
@@ -97,4 +117,23 @@ def retry_job(job_id: uuid.UUID, store: StoreDep) -> JobOut:
 
 @router.get("/stats", response_model=StatsOut)
 def get_stats(store: StoreDep) -> StatsOut:
-    return StatsOut.model_validate(store.stats())
+    s = store.stats()
+    return StatsOut(
+        status=s.status,
+        reasons=s.reasons,
+        jobs_by_status=s.by_status,
+        queue=QueueStats(
+            ready=s.ready,
+            scheduled=s.scheduled,
+            oldest_ready_age_seconds=s.oldest_ready_age_seconds,
+        ),
+        running=RunningStats(count=s.running, expired_leases=s.expired_leases),
+        dead=DeadStats(count=s.dead, oldest_age_seconds=s.oldest_dead_age_seconds),
+        throughput=ThroughputStats(
+            succeeded_last_1m=s.succeeded_last_1m,
+            succeeded_last_5m=s.succeeded_last_5m,
+            failed_attempts_last_1m=s.failed_attempts_last_1m,
+            failed_attempts_last_5m=s.failed_attempts_last_5m,
+        ),
+        workers=WorkerStats(active=s.active_workers),
+    )

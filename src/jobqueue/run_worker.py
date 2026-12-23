@@ -24,10 +24,16 @@ log = logging.getLogger("jobqueue.run_worker")
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = get_settings()
+    if settings.partner_timeout_seconds >= settings.worker_max_runtime_seconds:
+        raise SystemExit(
+            "PARTNER_TIMEOUT_SECONDS must be smaller than WORKER_MAX_RUNTIME_SECONDS,"
+            " otherwise a slow partner call is cut off from its lease before it can time out"
+        )
     worker = Worker(
         JobStore(make_engine(settings.database_url)),
         HANDLERS,
         lease_seconds=settings.worker_lease_seconds,
+        max_runtime=settings.worker_max_runtime_seconds,
         poll_interval=settings.worker_poll_interval,
         reap_interval=settings.worker_reap_interval,
     )

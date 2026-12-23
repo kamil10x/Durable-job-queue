@@ -1,8 +1,13 @@
-"""Worker loop. Mirrors DESIGN.md sections 6 and 7.
+"""Worker loop. Mirrors DESIGN.md sections 5 and 7.
 
 One worker = one loop: claim -> run handler (with a background heartbeat) -> complete
 or fail. Every state change is fenced by the lease token inside JobStore, so even if
 this worker is paused, reaped and replaced, it cannot overwrite the new owner's result.
+
+`max_runtime` bounds how long a job may keep its lease: after it, the heartbeat stops,
+the lease expires and the reaper gives the job to someone else. The hung handler itself
+is not killed (Python cannot safely do that), so the worker running it stays busy until
+the handler returns; restart such a worker.
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ class Worker:
         worker_id: str | None = None,
         lease_seconds: float = 30.0,
         heartbeat_interval: float | None = None,
+        max_runtime: float | None = None,
         poll_interval: float = 1.0,
         reap_interval: float = 10.0,
     ) -> None:
@@ -55,6 +61,14 @@ class Worker:
         self.heartbeat_interval = (
             heartbeat_interval if heartbeat_interval is not None else lease_seconds / 3
         )
+        if self.heartbeat_interval * 2 > lease_seconds:
+            raise ValueError(
+                "heartbeat_interval must be at most half of lease_seconds,"
+                " otherwise a single missed beat loses the job"
+            )
+        if max_runtime is not None and max_runtime <= 0:
+            raise ValueError("max_runtime must be positive")
+        self.max_runtime = max_runtime
         self.poll_interval = poll_interval
         self.reap_interval = reap_interval
 
@@ -123,7 +137,15 @@ class Worker:
             self.store.fail(job.id, token, f"{type(error).__name__}: {error}")
 
     def _heartbeat_loop(self, job_id: uuid.UUID, token: uuid.UUID, stop: threading.Event) -> None:
+        started = time.monotonic()
         while not stop.wait(self.heartbeat_interval):
+            if self.max_runtime is not None and time.monotonic() - started >= self.max_runtime:
+                log.warning(
+                    "job %s exceeded max_runtime (%.0fs); no longer extending its lease",
+                    job_id,
+                    self.max_runtime,
+                )
+                return  # the lease will expire and the reaper will requeue the job
             try:
                 if not self.store.heartbeat(job_id, token, lease_seconds=self.lease_seconds):
                     log.warning("job %s: lease lost during execution", job_id)

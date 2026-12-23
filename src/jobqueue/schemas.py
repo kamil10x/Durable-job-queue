@@ -1,10 +1,10 @@
-"""Request/response models for the HTTP API (DESIGN.md section 4)."""
+"""Request/response models for the HTTP API (DESIGN.md section 3)."""
 
 from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -62,10 +62,39 @@ class JobDetail(JobOut):
     attempt_history: list[AttemptOut]
 
 
-class StatsOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+class QueueStats(BaseModel):
+    ready: int  # queued and due now
+    scheduled: int  # queued with a future run_at (includes jobs waiting out a retry backoff)
+    oldest_ready_age_seconds: float | None  # the key lag indicator
 
-    by_status: dict[str, int]
-    oldest_queued_age_seconds: float | None
-    active_workers: int
-    succeeded_last_minute: int
+
+class RunningStats(BaseModel):
+    count: int
+    expired_leases: int  # running jobs whose lease lapsed and are not reaped yet (should be ~0)
+
+
+class DeadStats(BaseModel):
+    count: int
+    oldest_age_seconds: float | None
+
+
+class ThroughputStats(BaseModel):
+    succeeded_last_1m: int
+    succeeded_last_5m: int
+    failed_attempts_last_1m: int  # retryable + permanent failures + lost leases
+    failed_attempts_last_5m: int
+
+
+class WorkerStats(BaseModel):
+    active: int  # heartbeat within the last 30 seconds
+
+
+class StatsOut(BaseModel):
+    status: Literal["ok", "degraded", "critical"]
+    reasons: list[str]
+    jobs_by_status: dict[str, int]
+    queue: QueueStats
+    running: RunningStats
+    dead: DeadStats
+    throughput: ThroughputStats
+    workers: WorkerStats

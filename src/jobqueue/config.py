@@ -10,8 +10,10 @@ class Settings(BaseSettings):
     worker_lease_seconds: float = 30.0
     worker_poll_interval: float = 1.0
     worker_reap_interval: float = 10.0
+    # A job that runs longer than this stops being heartbeated and is taken back.
+    worker_max_runtime_seconds: float = 60.0
 
-    # Partner API. The timeout must stay well below the lease.
+    # Partner API. The timeout must stay below worker_max_runtime_seconds.
     partner_url: str = "http://localhost:9000"
     partner_timeout_seconds: float = 5.0
 

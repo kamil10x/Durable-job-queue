@@ -75,12 +75,58 @@ class ReapResult:
     dead: int
 
 
+HealthStatus = Literal["ok", "degraded", "critical"]
+
+
 @dataclass(frozen=True)
 class Stats:
     by_status: dict[str, int]
-    oldest_queued_age_seconds: float | None  # age of the longest-waiting *due* job
+    ready: int  # queued and due now
+    scheduled: int  # queued with a future run_at (includes retry backoff)
+    oldest_ready_age_seconds: float | None
+    running: int
+    expired_leases: int  # running, lease lapsed, not reaped yet (should be ~0)
+    dead: int
+    oldest_dead_age_seconds: float | None
+    succeeded_last_1m: int
+    succeeded_last_5m: int
+    failed_attempts_last_1m: int
+    failed_attempts_last_5m: int
     active_workers: int  # heartbeat within the last 30 s
-    succeeded_last_minute: int
+    status: HealthStatus
+    reasons: list[str]
+
+
+def compute_status(
+    *,
+    ready: int,
+    active_workers: int,
+    oldest_ready_age_seconds: float | None,
+    dead: int,
+    expired_leases: int,
+    lag_threshold_seconds: float,
+) -> tuple[HealthStatus, list[str]]:
+    """One-word health verdict for operators (DESIGN.md section 3)."""
+    critical: list[str] = []
+    degraded: list[str] = []
+    if ready > 0 and active_workers == 0:
+        critical.append(f"{ready} job(s) are ready but no worker is active")
+    if oldest_ready_age_seconds is not None and oldest_ready_age_seconds > lag_threshold_seconds:
+        degraded.append(
+            f"oldest ready job has waited {oldest_ready_age_seconds:.0f}s"
+            f" (threshold {lag_threshold_seconds:.0f}s)"
+        )
+    if dead > 0:
+        degraded.append(f"{dead} dead job(s) need attention")
+    if expired_leases > 0:
+        degraded.append(
+            f"{expired_leases} running job(s) have an expired lease (waiting for reaper)"
+        )
+    if critical:
+        return "critical", critical + degraded
+    if degraded:
+        return "degraded", degraded
+    return "ok", []
 
 
 def _record(cls: type[_T], row: Any) -> _T:
@@ -386,35 +432,102 @@ class JobStore:
                 {"id": worker_id, "job": current_job_id},
             )
 
-    def stats(self) -> Stats:
-        """Operator view for GET /stats. Read-only, uses the database clock."""
+    def stats(self, *, lag_threshold_seconds: float = 60.0) -> Stats:
+        """Operator view for GET /stats. Read-only, uses the database clock.
+
+        The failed-attempt outcome names below must match models.OUTCOME_*.
+        """
         with self.engine.connect() as conn:
-            counts: dict[str, int] = dict(
-                conn.execute(text("SELECT status, count(*) FROM jobs GROUP BY status")).all()
-            )
-            age = conn.execute(
-                text(
-                    "SELECT EXTRACT(EPOCH FROM now() - min(run_at)) FROM jobs"
-                    " WHERE status = 'queued' AND run_at <= now()"
+            counts: dict[str, int] = {
+                str(status): int(n)
+                for status, n in conn.execute(
+                    text("SELECT status, count(*) FROM jobs GROUP BY status")
+                ).all()
+            }
+            q = (
+                conn.execute(
+                    text(
+                        """
+                        SELECT
+                          count(*) FILTER (WHERE status = 'queued' AND run_at <= now()) AS ready,
+                          count(*) FILTER (WHERE status = 'queued' AND run_at > now()) AS scheduled,
+                          EXTRACT(EPOCH FROM now() - min(run_at)
+                            FILTER (WHERE status = 'queued' AND run_at <= now())) AS oldest_ready,
+                          count(*) FILTER (WHERE status = 'running') AS running,
+                          count(*) FILTER (
+                            WHERE status = 'running' AND lease_expires_at < now()) AS expired,
+                          count(*) FILTER (WHERE status = 'dead') AS dead,
+                          EXTRACT(EPOCH FROM now() - min(finished_at)
+                            FILTER (WHERE status = 'dead')) AS oldest_dead
+                        FROM jobs
+                        WHERE status IN ('queued', 'running', 'dead')
+                        """
+                    )
                 )
-            ).scalar_one()
+                .mappings()
+                .one()
+            )
+            t = (
+                conn.execute(
+                    text(
+                        """
+                        SELECT
+                          count(*) FILTER (
+                            WHERE outcome = 'succeeded'
+                              AND finished_at > now() - interval '1 minute') AS ok_1m,
+                          count(*) FILTER (WHERE outcome = 'succeeded') AS ok_5m,
+                          count(*) FILTER (
+                            WHERE outcome IN
+                                ('retryable_failure', 'permanent_failure', 'lease_expired')
+                              AND finished_at > now() - interval '1 minute') AS bad_1m,
+                          count(*) FILTER (
+                                WHERE outcome IN (
+                                    'retryable_failure',
+                                    'permanent_failure',
+                                    'lease_expired'
+                                )
+                            ) AS bad_5m
+                        FROM job_attempts
+                        WHERE finished_at > now() - interval '5 minutes'
+                        """
+                    )
+                )
+                .mappings()
+                .one()
+            )
             workers = conn.execute(
                 text(
-                    "SELECT count(*) FROM workers "
-                    "WHERE last_heartbeat_at > now() - interval '30 seconds'"
+                    "SELECT count(*) FROM workers"
+                    " WHERE last_heartbeat_at > now() - interval '30 seconds'"
                 )
             ).scalar_one()
-            recent = conn.execute(
-                text(
-                    "SELECT count(*) FROM jobs"
-                    " WHERE status = 'succeeded' AND finished_at > now() - interval '1 minute'"
-                )
-            ).scalar_one()
+
+        oldest_ready = None if q["oldest_ready"] is None else float(q["oldest_ready"])
+        oldest_dead = None if q["oldest_dead"] is None else float(q["oldest_dead"])
+        status, reasons = compute_status(
+            ready=int(q["ready"]),
+            active_workers=int(workers),
+            oldest_ready_age_seconds=oldest_ready,
+            dead=int(q["dead"]),
+            expired_leases=int(q["expired"]),
+            lag_threshold_seconds=lag_threshold_seconds,
+        )
         return Stats(
             by_status={s: int(counts.get(s, 0)) for s in models.STATUSES},
-            oldest_queued_age_seconds=None if age is None else float(age),
+            ready=int(q["ready"]),
+            scheduled=int(q["scheduled"]),
+            oldest_ready_age_seconds=oldest_ready,
+            running=int(q["running"]),
+            expired_leases=int(q["expired"]),
+            dead=int(q["dead"]),
+            oldest_dead_age_seconds=oldest_dead,
+            succeeded_last_1m=int(t["ok_1m"]),
+            succeeded_last_5m=int(t["ok_5m"]),
+            failed_attempts_last_1m=int(t["bad_1m"]),
+            failed_attempts_last_5m=int(t["bad_5m"]),
             active_workers=int(workers),
-            succeeded_last_minute=int(recent),
+            status=status,
+            reasons=reasons,
         )
 
 
