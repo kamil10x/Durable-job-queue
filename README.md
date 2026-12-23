@@ -50,7 +50,7 @@ The interactive API docs are at <http://localhost:8000/docs>.
 |---|---|
 | `POST /jobs` | Submit a job. `201` created, `200` replay of an earlier identical submission, `409` same `Idempotency-Key` with a different body, `422` invalid. |
 | `GET /jobs/{id}` | Status, result, last error, and full attempt history. `404` if unknown. |
-| `GET /stats` | Job counts by status, age of the oldest due job, active workers (heartbeat within 30 s), successes in the last minute. |
+| `GET /stats` | Operator health: a `status` of `ok`, `degraded` or `critical` with `reasons`, plus job counts by status, queue lag (`ready`, `scheduled`, oldest ready age), running and expired leases, dead jobs, throughput over 1 and 5 minutes, and active workers (heartbeat within 30 s). |
 | `GET /jobs?status=&limit=&offset=` | List jobs, newest first. Use `status=dead` to find jobs needing attention. |
 | `POST /jobs/{id}/retry` | Operator action: put a `dead` job back in the queue (attempts reset, history kept). `409` if the job is not dead. |
 | `GET /health` | Liveness. |
@@ -60,7 +60,7 @@ The interactive API docs are at <http://localhost:8000/docs>.
 | Field | Default | Rules |
 |---|---|---|
 | `name` | required | 1-100 chars; must be a registered job type |
-| `payload` | `{}` | JSON object |
+| `payload` | `{}` | JSON object, at most 64 KB (`413` above) |
 | `priority` | `0` | -100 to 100, **higher runs first** |
 | `run_at` | now | ISO 8601 **with a timezone**, e.g. `2026-12-20T10:00:00Z` |
 | `max_attempts` | `5` | 1 to 20 |
@@ -110,6 +110,7 @@ Environment variables (a `.env` file also works):
 | `WORKER_LEASE_SECONDS` | `30` | How long a claim lasts without a heartbeat |
 | `WORKER_POLL_INTERVAL` | `1` | Seconds between polls when idle |
 | `WORKER_REAP_INTERVAL` | `10` | Seconds between crash-recovery sweeps |
+| `WORKER_MAX_RUNTIME_SECONDS` | `60` | A job running longer stops being heartbeated and is taken back. Must be larger than `PARTNER_TIMEOUT_SECONDS`. |
 | `PARTNER_URL` | `http://localhost:9000` | Partner API base URL |
 | `PARTNER_TIMEOUT_SECONDS` | `5` | Per-request timeout to the partner |
 
@@ -135,7 +136,9 @@ testcontainers (Docker required); set `TEST_DATABASE_URL` to use an existing dat
 | `test_schema.py` | Migration, constraints, indexes |
 | `test_store.py` | Idempotency, claim order, no double-claim, fencing, crash recovery, retry, dead-letter |
 | `test_worker.py`, `test_worker_loop.py` | Error mapping, heartbeat, lost-lease handling, graceful shutdown |
-| `test_api.py` | Status codes, validation, operator endpoints |
+| `test_api.py`, `test_api_extras.py` | Status codes, validation, payload limit, operator endpoints, `/stats` shape |
+| `test_stats.py` | Stats numbers and the ok / degraded / critical verdict |
+| `test_worker_limits.py` | `max_runtime` takes back a hung job; worker settings are validated |
 | `test_partner.py` | Partner behavior, client error mapping, lost-response-then-retry applies once |
 | `test_chaos.py` | Real workers `SIGKILL`ed mid-job; no job lost; partner receipts show one effect per job |
 | `test_soak.py` | 2,000 jobs, 6 workers, random kills (about 1-2 min; `SOAK_JOBS` changes the size) |

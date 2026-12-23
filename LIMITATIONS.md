@@ -34,9 +34,9 @@ A handler **must be safe to run more than once for the same job**. Concretely:
 2. **Do not assume "it ran once."** Anything that runs before `complete()` can run again.
 3. **Raise `PermanentError` only when retrying cannot help** (bad payload, 4xx).
    Raise `RetryableError` (or let an unexpected exception escape) for temporary problems.
-4. **Set a network timeout on every outbound call.** The worker keeps a job's lease
-   alive while the handler runs, so a handler that hangs forever hangs the job forever
-   (see 4.1).
+4. **Set a network timeout on every outbound call**, and keep it below
+   `WORKER_MAX_RUNTIME_SECONDS` (default 60 s; the worker refuses to start otherwise).
+   A job that outlives `max_runtime` is taken away from its worker (see 4.1).
 5. **Do not rely on ordering** between jobs (see 4.4).
 
 `tests/test_chaos.py::test_without_partner_idempotency_duplicate_effects_happen`
@@ -52,6 +52,7 @@ applies some actions twice.
 | Partner reply is lost (action applied, caller sees 503) | Job is retried with backoff; the key prevents a second effect. | Yes: `test_partner.py` |
 | Partner returns 5xx, 429, or times out | `RetryableError`: requeued with exponential backoff and full jitter; `Retry-After` is used as a minimum. | Yes |
 | Partner returns another 4xx | `PermanentError`: job goes straight to `dead`. | Yes |
+| Handler runs longer than `max_runtime` (default 60 s) | The worker stops extending the lease, it expires, the reaper requeues the job (counts as an attempt). The hung handler is **not** killed. | Yes: `test_worker_limits.py` |
 | Retries run out (`attempts >= max_attempts`) | Job moves to `dead` and stays there until an operator retries it. | Yes |
 | Worker is paused (GC, laptop sleep), lease expires, job is given to another worker, first worker wakes up | Its late `complete()`/`fail()` is rejected (wrong lease token). Its result is discarded. | Yes: `test_store.py`, `test_worker.py` |
 | Two workers claim at the same time | Postgres row locks with `SKIP LOCKED`: each gets a different job. | Yes: 8 threads drain 50 jobs |
@@ -65,12 +66,14 @@ applies some actions twice.
 
 ## 4. Known limitations
 
-### 4.1 A hung handler is never timed out
-The heartbeat thread keeps the lease alive for as long as the worker process lives.
-A handler that blocks forever (no timeout on a socket, an infinite loop) holds its job
-`running` forever and occupies that worker. There is no maximum job runtime.
-*Mitigation:* handlers must set their own timeouts (rule 4 above). A future fix is a
-`max_runtime` after which the worker stops heartbeating.
+### 4.1 A hung handler is cut off from its job, but not killed
+After `max_runtime` (default 60 s, one global value, not per job type) the worker stops
+extending the lease. The lease expires and the job goes to another worker, so **the job
+is not stuck**. But Python cannot safely kill a running handler, so the hung call keeps
+running (it may still cause its side effect, see 4.2) and **that worker stays busy until
+the handler returns**. A worker with a permanently hung handler must be restarted; it
+shows up in `/stats` as inactive after 30 s.
+*Mitigation:* handlers must set their own timeouts (rule 4 above).
 
 ### 4.2 A zombie handler keeps running after its lease is lost
 If a worker loses its lease (long pause, database unreachable for longer than the
@@ -106,8 +109,8 @@ by `/stats` after 30 s, but not removed).
 
 ### 4.7 No authentication or authorization
 Anyone who can reach the API can submit jobs, read results, call
-`POST /jobs/{id}/retry`, and read `/stats`. There is also no limit on payload or
-result size beyond what PostgreSQL and the HTTP server allow.
+`POST /jobs/{id}/retry`, and read `/stats`. Payloads are limited to 64 KB
+(HTTP 413 above that); **results are not size-limited**.
 
 ### 4.8 Single PostgreSQL = single point of failure
 PostgreSQL is the only infrastructure, by requirement. There is no replication or
@@ -120,7 +123,10 @@ Workers poll (default every 1 s) rather than being notified (`LISTEN/NOTIFY` is 
 used). Every claim, heartbeat, and completion is a database round trip, so throughput
 is bounded by one PostgreSQL instance. The soak test (2,000 jobs, 6 workers, random
 kills) finished in roughly 40-70 s on a development laptop, but that run includes test
-overhead and is **not a benchmark**.
+overhead and is **not a benchmark**. `GET /stats` runs a few aggregate queries over
+`jobs` and recent `job_attempts` on every call (there is no index on
+`job_attempts.finished_at`); fine at this scale, but it should not be polled very
+aggressively on a huge table.
 
 ### 4.10 Job types are bound at runtime
 A job whose `name` has no handler in the worker (for example after a handler is

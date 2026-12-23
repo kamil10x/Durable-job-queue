@@ -781,3 +781,47 @@ and predictable; API uses the same models), Alembic migrations, Postgres
 15, pytest with Docker-based integration tests, ruff and mypy (strict)
 with no inline suppressions, `docker compose up` brings up Postgres,
 migration step, API, N workers and the mock partner.
+
+## 15. As-built notes (what changed during implementation)
+
+Sections 1-14 are the week-1 design, kept as written so the review history stays
+honest. This section records where the finished system differs from it, and how the
+open questions were handled. Status: **implemented**, with automated tests for every guarantee (see README).
+
+### 15.1 Differences from the design
+
+| Design said | As built | Why |
+|---|---|---|
+| Job type named `partner.call` | Registry key is `partner_call` | Underscore avoids any ambiguity with dotted routing or namespacing. Cosmetic. |
+| Per-job-type config (timeout, max attempts, backoff) in the registry (§13) | `HANDLERS` is a plain `name -> function` dict. Lease, `max_runtime`, poll and reap intervals are global settings; the client may override `max_attempts`. | Per-type config was not needed by any shipped job. The registry is still the one place to add it. |
+| `max_runtime` per job type (§5) | One global `WORKER_MAX_RUNTIME_SECONDS` (default 60 s). After it the worker stops heartbeating, so the lease expires and the job is taken back. The hung handler is not killed (LIMITATIONS 4.1). | Simplest mechanism that keeps a hung job from being stuck. |
+| Startup validation of inconsistent settings (§12) | `Worker` rejects `heartbeat_interval > lease/2` and a non-positive `max_runtime`; `run_worker` refuses `PARTNER_TIMEOUT_SECONDS >= WORKER_MAX_RUNTIME_SECONDS`. | Covers the two orderings the design called out. Other settings are not cross-checked. |
+| `GET /health`: liveness plus DB connectivity (§3) | Liveness only (`{"status": "ok"}`) | The compose `migrate` step and the `/stats` endpoint already surface database problems; a failing health check would make the API restart-loop during a Postgres blip. |
+| Attempt outcomes `failed_retry`, `failed_permanent` (§4) | `retryable_failure`, `permanent_failure` (plus `succeeded`, `lease_expired`) | Clearer names. Used consistently in code, tests and SQL. |
+| `/stats` thresholds configurable (Q12) | The lag threshold is a fixed default of 60 s, passed as a parameter to `JobStore.stats()`, not an environment variable. | Kept the surface small; trivial to expose. |
+| `/stats` failed attempts | Counts retryable failures, permanent failures and lost leases | A crash is a failed attempt from the operator's point of view. |
+| Chaos test with deterministic kill points (§8) | Real `SIGKILL` of a worker that is holding a job right now, chosen at random (seeded). The soak test does the same at larger scale. | Randomised mid-job kills hit the "after the partner accepted, before commit" window across many runs. The partner's receipts are the ground truth. |
+| Soak "reduced size in CI, full size manually" (§8) | Default 2,000 jobs; CI sets `SOAK_JOBS=500`. | As designed. |
+| `SIGTERM`: finish within a grace period, otherwise stop heartbeating (§5) | The worker finishes the current job and exits. If the process outlives Docker's `stop_grace_period` (40 s), it is `SIGKILL`ed and recovered through lease expiry. | Same end result with less code. |
+| Backoff test checks `run_at` gaps (§8) | Backoff bounds are unit-tested in `test_backoff.py`; the store tests check status transitions. Chaos and soak skip real backoff waits (test-only shortcut). | Keeps the suite fast; documented in LIMITATIONS section 5. |
+
+### 15.2 How the open questions were resolved
+
+The partner is our own mock (`mock_partner.py`), so these are our decisions. If the
+mentor supplies a different partner, only `partner_client.py` should need to change.
+
+- **Q1 (idempotency):** the mock honours an `Idempotency-Key` header; on a repeat it
+  returns success with `duplicate: true` and does not apply the action again. The job
+  id is the key. A switch (`PARTNER_DEDUPE=false`) turns this off to demonstrate the
+  duplicate-effect failure.
+- **Q2 (receipts):** `GET /receipts` returns, per key, how many requests arrived and how
+  many were applied. The chaos and soak tests assert on it.
+- **Q3 (failure modes):** random delay, 503 before acting, 429 with `Retry-After`, and
+  "applied but the reply is a 503". Timeouts, connection errors, 408, 429 and 5xx are
+  retryable; other 4xx are permanent.
+- **Q4 (delivery):** at-least-once, stated in section 2 and LIMITATIONS section 1.
+- **Q5-Q7, Q9-Q11:** unchanged from section 11 (no retention policy, no cancel, no
+  priority aging, `run_at` means "not before", no authentication). All are listed in
+  LIMITATIONS.md. The 64 KB payload limit from section 3 is enforced (HTTP 413).
+- **Q8, Q12:** no scale targets were given; the polling interval is 1 s and the `/stats`
+  lag threshold is 60 s.
